@@ -528,6 +528,21 @@ jobs:
                   if len(parts) == 2:
                       results[-1] = parts[0] + "| masque.pages.dev"
 
+          # 输出时给地区名加上旗帜（小写国家代码），未知地区用 🇺🇳
+          NAME_TO_CC = {v: k.lower() for k, v in COUNTRY.items()}
+
+          def add_flag(line):
+              # ip:port@NAME | ip | port | tag  ->  ip:port@cc NAME | ip | port | tag
+              head, sep, tail = line.partition("@")
+              if not sep:
+                  return line
+              name, _, rest = tail.partition("|")
+              name = name.strip()
+              prefix = NAME_TO_CC.get(name, "🇺🇳")
+              return f"{head}@{prefix} {name} |{rest}"
+
+          results = [add_flag(line) for line in results]
+
           pathlib.Path(PRIMARY_FILE).parent.mkdir(parents=True, exist_ok=True)
           pathlib.Path(PRIMARY_FILE).write_text("\n".join(results) + "\n", encoding="utf-8")
           
