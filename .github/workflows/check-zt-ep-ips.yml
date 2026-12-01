@@ -597,6 +597,40 @@ jobs:
               
           pathlib.Path("check_should_commit").write_text("1\n", encoding="utf-8")
           print(f"Wrote {len(results)} lines to {PRIMARY_FILE}")
+
+          # ========== 统计：按 ip:port 比对，打印完整行文本（含 @ 后地区） ==========
+          def line_key(line):
+              try:
+                  ip_port = line.split("|", 1)[0].split("@", 1)[0].strip()
+                  ip, port = ip_port.split(":", 1)
+                  return (ip, port)
+              except Exception:
+                  return None
+
+          old_lines = {}
+          for ln in primary_text.splitlines():
+              if not ln.strip():
+                  continue
+              k = line_key(ln)
+              if k and k not in old_lines:
+                  old_lines[k] = ln
+
+          final_lines = {}
+          for ln in results:
+              k = line_key(ln)
+              if k and k not in final_lines:
+                  final_lines[k] = ln
+
+          added = [ln for k, ln in final_lines.items() if k not in old_lines]
+          removed = [ln for k, ln in old_lines.items() if k not in final_lines]
+
+          print("\n---- 与主数据源对比 ----")
+          print(f"新增 {len(added)} 条：")
+          for x in added:
+              print(f"  + {mask_ip_text(x)}")
+          print(f"删除 {len(removed)} 条：")
+          for x in removed:
+              print(f"  - {mask_ip_text(x)}")
           PY
 
       - name: Upload valid list to API
