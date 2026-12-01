@@ -133,11 +133,52 @@ jobs:
           CONFIG = "config.json"
           API_URL = "https://api.ip2location.io/"
 
-          # 剔除列表：这些 IP 不参与有效性验证
+          # 剔除列表：命中的 IP 不参与验证，也不会写入/上传（不进 KV）
+          # 支持格式（可混合）：
+          #   1.1.1.1:8443  精确匹配该 IP + 端口
+          #   1.1.1.1       匹配该 IP 的所有端口
+          #   1.1.1         匹配前 3 段为 1.1.1 的所有 IP（任意端口）
+          #   1.1           匹配前 2 段为 1.1 的所有 IP（任意端口）
           BLACKLIST_IPS = [
-              # 在这里添加需要剔除的 IP，例如：
+              # 在这里添加需要剔除的条目，例如：
+              # "1.2.3.4:8443",
               # "1.2.3.4",
+              # "1.2.3",
+              # "1.2",
           ]
+
+          def parse_blacklist(entry):
+              entry = (entry or "").strip()
+              if not entry:
+                  return None
+              ip_part = entry
+              port = None
+              if ":" in entry:
+                  ip_part, port = entry.rsplit(":", 1)
+                  if not port.isdigit():
+                      return None
+              try:
+                  octets = [int(p) for p in ip_part.split(".")]
+              except ValueError:
+                  return None
+              if not 2 <= len(octets) <= 4:
+                  return None
+              return octets, port
+
+          BLACKLIST = [p for p in (parse_blacklist(e) for e in BLACKLIST_IPS) if p]
+
+          def is_blacklisted(ip, port):
+              # 按条目段数做前缀匹配；条目带端口时端口也必须一致
+              try:
+                  ip_octets = [int(o) for o in ip.split(".")]
+              except ValueError:
+                  return False
+              for octets, bl_port in BLACKLIST:
+                  if bl_port is not None and bl_port != port:
+                      continue
+                  if len(ip_octets) >= len(octets) and ip_octets[:len(octets)] == octets:
+                      return True
+              return False
 
           COUNTRY = {
           "AF":"阿富汗","AL":"阿尔巴尼亚","DZ":"阿尔及利亚","AS":"美属萨摩亚","AD":"安道尔",
@@ -292,10 +333,9 @@ jobs:
           else:
               print(f"Extra {EXTRA_FILE} not found, ignore")
 
-          # 剔除黑名单 IP
-          blacklist_set = set(BLACKLIST_IPS)
+          # 剔除黑名单：命中 IP / IP:端口 / 网段前缀的，任意端口都排除
           original_count = len(items)
-          items = [(ip, port) for ip, port in items if ip not in blacklist_set]
+          items = [(ip, port) for ip, port in items if not is_blacklisted(ip, port)]
           skipped = original_count - len(items)
           if skipped:
               print(f"Skipped {skipped} endpoints from blacklist")
