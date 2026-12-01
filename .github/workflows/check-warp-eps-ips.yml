@@ -23,7 +23,7 @@ permissions:
 env:
   CONNECT_TIMEOUT: "6"
   API_TIMEOUT: "6"
-  API_RETRY: "2"
+  API_RETRY: "5"
   LOCAL_PORT_START: "4000"
   PRIMARY_FILE: "warp-ipv4.txt"
   EXTRA_FILE: "warp-ips.txt"
