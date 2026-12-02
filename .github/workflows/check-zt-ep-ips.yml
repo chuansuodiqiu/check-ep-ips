@@ -23,7 +23,7 @@ permissions:
 env:
   CONNECT_TIMEOUT: "6"
   API_TIMEOUT: "6"
-  API_RETRY: "5"
+  API_RETRY: "3"
   LOCAL_PORT_START: "5000"
   PRIMARY_FILE: "zt-ipv4.txt"
   EXTRA_FILE: "zt-ips.txt"
@@ -120,7 +120,7 @@ jobs:
       - name: Run endpoint checker
         id: check
         run: |
-          python3 << 'PY'
+          python3 -u << 'PY'
           import json, os, re, subprocess, time, pathlib, socket
 
           CONNECT_TIMEOUT = int(os.environ.get("CONNECT_TIMEOUT", "5"))
@@ -131,13 +131,16 @@ jobs:
           EXTRA_FILE = os.environ.get("EXTRA_FILE", "zt-ips.txt")
           USQUE = os.path.abspath("./usque")
           CONFIG = "config.json"
-          API_URLS = [
-              "https://api.ip2location.io/",
-              "https://api.ip.sb/geoip",
-              "https://ipwho.is/",
+          # 数据源：URL + 该接口对应的 country 字段名
+          API_SOURCES = [
+              ("https://ipinfo.io/json", "country"),
+              ("https://api.ip.sb/geoip", "country_code"),
+              ("https://ipwho.is/", "country_code"),
+              ("https://api.ip2location.io/", "country_code"),
+              ("http://ip-api.com/json/", "countryCode"),
           ]
 
-          # 剔除列表：命中的 IP 不参与验证，也不会写入/上传（不进 KV）
+          # 剔除列表：命中的 IP 不参与验证
           # 支持格式（可混合）：
           #   1.1.1.1:8443  精确匹配该 IP + 端口
           #   1.1.1.1       匹配该 IP 的所有端口
@@ -269,11 +272,11 @@ jobs:
               except OSError:
                   return False
 
-          def parse_cc(text):
+          def parse_cc(text, field):
               if not text:
                   return None
-              m = re.search(r'"country_code"\s*:\s*"([A-Z]{2})"', text)
-              return m.group(1) if m else None
+              m = re.search(r'"%s"\s*:\s*"([A-Za-z]{2})"' % re.escape(field), text)
+              return m.group(1).upper() if m else None
 
           def curl_api(local_port, url, timeout):
               cmd = [
@@ -292,24 +295,21 @@ jobs:
               # values: 按接口顺序的 country_code（失败为 None）
               # 返回 (结果, 是否需要重试)
               ok = [v for v in values if v]
-              n = len(ok)
-              if n == 3:
-                  uniq = set(ok)
-                  if len(uniq) == 1:
-                      return ok[0], False
-                  if len(uniq) == 2:
-                      for v in uniq:
-                          if ok.count(v) >= 2:
-                              return v, False
-                  # 三个都不同：重试，先拿第一个兜底
-                  return ok[0], True
-              if n == 2:
-                  # 两个成功：一致取该值，不一致取第一个
-                  return ok[0], False
-              if n == 1:
-                  return ok[0], False
-              # 三个都失败：重试
-              return None, True
+              if not ok:
+                  return None, True  # 全部失败：重试
+              counts = {}
+              for v in ok:
+                  counts[v] = counts.get(v, 0) + 1
+              top = max(counts.values())
+              leaders = [v for v, c in counts.items() if c == top]
+              if len(counts) == 1:
+                  return ok[0], False          # 全部一致
+              if top >= 2 and len(leaders) == 1:
+                  return leaders[0], False     # 唯一多数/相对多数
+              if len(ok) == 2:
+                  return ok[0], False          # 仅两个成功且不同：取第一个
+              # 其余（全不同或票数并列）：重试，先拿第一个兜底
+              return ok[0], True
 
           def start_usque(local_port, remote_port, log_path):
               stop_usque()
@@ -426,7 +426,7 @@ jobs:
                   "-x", f"socks5h://127.0.0.1:{local_port}",
                   "--max-time", str(API_TIMEOUT),
                   "-o", f"resp_{local_port}.txt",
-                  API_URLS[0],
+                  API_SOURCES[0][0],
               ]
               curl_proc = subprocess.Popen(curl_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -445,7 +445,7 @@ jobs:
                           resp = pathlib.Path(f"resp_{local_port}.txt").read_text(encoding="utf-8", errors="ignore")
                       except Exception:
                           pass
-                      if parse_cc(resp):
+                      if parse_cc(resp, API_SOURCES[0][1]):
                           early_ok = True
                       if "Connected to MASQUE server" in read_log(log_path):
                           connected = True
@@ -481,12 +481,12 @@ jobs:
               except Exception:
                   pass
 
-              # 三个接口分别查询 country_code（首个接口复用上面的探测结果）
-              api_values = [parse_cc(resp)]
+              # 各接口分别查询 country_code（首个接口复用上面的探测结果）
+              api_values = [parse_cc(resp, API_SOURCES[0][1])]
               if api_values[0] is None:
-                  api_values[0] = parse_cc(curl_api(local_port, API_URLS[0], API_TIMEOUT))
-              for url in API_URLS[1:]:
-                  api_values.append(parse_cc(curl_api(local_port, url, API_TIMEOUT)))
+                  api_values[0] = parse_cc(curl_api(local_port, API_SOURCES[0][0], API_TIMEOUT), API_SOURCES[0][1])
+              for url, field in API_SOURCES[1:]:
+                  api_values.append(parse_cc(curl_api(local_port, url, API_TIMEOUT), field))
               print(f"    [..] API cc: {api_values}")
 
               cc, need_retry = decide_cc(api_values)
@@ -495,7 +495,7 @@ jobs:
                   attempt += 1
                   print(f"    [..] API retry {attempt}/{1+API_RETRY}...")
                   time.sleep(0.4)
-                  new_values = [parse_cc(curl_api(local_port, u, API_TIMEOUT)) for u in API_URLS]
+                  new_values = [parse_cc(curl_api(local_port, url, API_TIMEOUT), field) for url, field in API_SOURCES]
                   print(f"    [..] API cc: {new_values}")
                   new_cc, need_retry = decide_cc(new_values)
                   if new_cc is not None:
