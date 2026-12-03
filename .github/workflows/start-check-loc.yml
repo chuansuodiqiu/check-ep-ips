@@ -2,7 +2,7 @@ name: "start-本地手动-check-eps-ips-loc"
 
 on:
   #schedule:
-    #- cron: '0 * * * *' 
+    #- cron: '0 * * * *'
   workflow_dispatch:
 
 permissions:
@@ -18,30 +18,33 @@ jobs:
 
       - name: 执行工作流序列
         run: |
-          # 定义任务列表：文件名|等待时间(秒)
-          # 你可以在这里非常方便地编辑顺序和时间
           WORKFLOWS=(
             "check-warp-eps-ips-loc.yml|0"
             "check-zt-ep-ips-loc.yml|5"
           )
 
+          FAILED=0
           for item in "${WORKFLOWS[@]}"; do
             IFS="|" read -r FILE WAIT_TIME <<< "$item"
-            
+
             echo "---------------------------------------"
             echo "▶️ 正在启动: $FILE"
-            
-            # 使用 || true 确保即使失败，脚本也不会退出
+
             if gh workflow run "$FILE" --ref main; then
-              echo "✅ $FILE 启动成功"
+              echo "✅ $FILE 触发成功（后台异步运行，不等待）"
             else
-              echo "❌ $FILE 启动失败，跳过并继续下一个任务..."
+              echo "❌ $FILE 触发失败"
+              FAILED=1
             fi
-            
+
             if [ "$WAIT_TIME" -gt 0 ]; then
-              echo "⌛ 等待 ${WAIT_TIME} 秒后执行下一个任务..."
+              echo "⌛ 等待 ${WAIT_TIME} 秒后触发下一个..."
               sleep "$WAIT_TIME"
             fi
           done
+
+          echo "======================================="
+          echo "🎉 全部触发完成，编排任务结束（子工作流继续在后台运行）"
+          exit $FAILED
         env:
           GH_TOKEN: ${{ github.token }}
