@@ -1,4 +1,4 @@
-name: "本地手动-check-eps-ips-loc"
+name: "start-本地手动-check-eps-ips-loc"
 
 on:
   #schedule:
