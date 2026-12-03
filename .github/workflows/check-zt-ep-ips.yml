@@ -27,6 +27,7 @@ env:
   LOCAL_PORT_START: "5000"
   PRIMARY_FILE: "zt-ipv4.txt"
   EXTRA_FILE: "zt-ips.txt"
+  LOCAL_EXTRA_FILE: "ep-zt.txt"
   PRIMARY_KEY: "zt-ipv4"
   EXTRA_KEY: "zt-ips"
   USQUE_REPO: "Diniboy1123/usque"
@@ -129,6 +130,7 @@ jobs:
           LOCAL_PORT = int(os.environ.get("LOCAL_PORT_START", "5000"))
           PRIMARY_FILE = os.environ.get("PRIMARY_FILE", "zt-ipv4.txt")
           EXTRA_FILE = os.environ.get("EXTRA_FILE", "zt-ips.txt")
+          LOCAL_EXTRA_FILE = os.environ.get("LOCAL_EXTRA_FILE", "ep-zt.txt")
           USQUE = os.path.abspath("./usque")
           CONFIG = "config.json"
           # 数据源：URL + 该接口对应的 country 字段名
@@ -339,10 +341,11 @@ jobs:
                       items.append((m.group(1), m.group(2)))
               return items
 
-          # 合并主数据源 + 可选附加数据源（去重，保序）
+          # 合并主数据源 + 可选附加数据源（远端 EXTRA + 本地 LOCAL_EXTRA，去重保序）
           primary_text = pathlib.Path(PRIMARY_FILE).read_text(encoding="utf-8", errors="ignore")
           items = parse_ip_port_lines(primary_text)
           seen = set(items)
+          # 远端附加源
           extra_path = pathlib.Path(EXTRA_FILE)
           if extra_path.is_file():
               extra_text = extra_path.read_text(encoding="utf-8", errors="ignore")
@@ -354,11 +357,28 @@ jobs:
                           items.append(it)
                           seen.add(it)
                           added += 1
-                  print(f"Merged extra {EXTRA_FILE}: +{added} unique (raw {len(extra_items)})")
+                  print(f"Merged remote extra {EXTRA_FILE}: +{added} unique (raw {len(extra_items)})")
               else:
-                  print(f"Extra {EXTRA_FILE} is empty, ignore")
+                  print(f"Remote extra {EXTRA_FILE} is empty, ignore")
           else:
-              print(f"Extra {EXTRA_FILE} not found, ignore")
+              print(f"Remote extra {EXTRA_FILE} not found, ignore")
+          # 本地附加源（仓库根目录的 ep-warp.txt / ep-zt.txt）
+          local_extra_path = pathlib.Path(LOCAL_EXTRA_FILE)
+          if local_extra_path.is_file():
+              local_extra_text = local_extra_path.read_text(encoding="utf-8", errors="ignore")
+              local_extra_items = parse_ip_port_lines(local_extra_text)
+              if local_extra_items:
+                  added = 0
+                  for it in local_extra_items:
+                      if it not in seen:
+                          items.append(it)
+                          seen.add(it)
+                          added += 1
+                  print(f"Merged local extra {LOCAL_EXTRA_FILE}: +{added} unique (raw {len(local_extra_items)})")
+              else:
+                  print(f"Local extra {LOCAL_EXTRA_FILE} is empty, ignore")
+          else:
+              print(f"Local extra {LOCAL_EXTRA_FILE} not found, ignore")
 
           # 剔除黑名单：命中 IP / IP:端口 / 网段前缀的，任意端口都排除
           original_count = len(items)
@@ -758,4 +778,19 @@ jobs:
             echo "已清空 zt-ips"
           else
             echo "清空 zt-ips 失败（下次提取会覆盖，不影响）"
+          fi
+
+      - name: Delete local extra input file
+        if: success()
+        run: |
+          # 只有本次检测产生了有效结果（check_should_commit=1）才删；否则保留供下次继续合并
+          if [ ! -f check_should_commit ] || [ "$(cat check_should_commit)" != "1" ]; then
+            echo "Skip delete (no valid endpoints or all regions unknown)"
+            exit 0
+          fi
+          if [ -f "$LOCAL_EXTRA_FILE" ]; then
+            rm -f "$LOCAL_EXTRA_FILE"
+            echo "已删除本地附加源 $LOCAL_EXTRA_FILE"
+          else
+            echo "本地附加源 $LOCAL_EXTRA_FILE 不存在，无需删除"
           fi
