@@ -10,8 +10,8 @@
 # 校验不通过则回退到备份。API 地址和 token 只走环境变量，绝不打印到日志。
 # 日志里的 IP 只显示前两段和最后一段，第三段打码，如 83.229.*.16。
 # 探针环节：usque 连通后、地理位置查询前，用 Globalping 中国探针（CN，limit=1）测 IP:端口；
-#   链式重试最多 3 次（第 1 次不通才做第 2 次，第 2 次不通才做第 3 次），通了记 avg 延迟；
-#   按多数裁决：明确不通 >= 2 次则剔除；接口异常 >= 2 次则跳过本环节。
+#   链式重试最多 3 次，城市按顺序轮换（北京→上海→回退全国），通了记 avg 延迟；
+#   按多数裁决：明确不通 >= 2 次则剔除；接口异常 >= 2 次则跳过本环节；422 也算接口异常。
 #   最终按国家分组、组内按延迟从低到高，每国只留最低前 15 个；国家顺序仍按 PRIORITY 数组。
 # Secret: GLOBALPING_TOKEN = Globalping API token（可选，未设置则匿名调用，250 次/小时；有 token 500 次/小时）
 # 额度可见性：日志只打印是否走 token 和本小时剩余额度（X-RateLimit-Remaining），绝不打印 token 本身。
@@ -306,8 +306,10 @@ jobs:
                   return ""
 
           # ========== 新增：Globalping 中国探针 ==========
-          # 只用 CN 探针，每次请求 limit=1；链式重试最多 3 次；任一次通即有效；
-          # 多数裁决：明确不通 >= 2 次剔除，接口异常 >= 2 次跳过本环节。
+          # 只用 CN 探针，每次请求 limit=1；链式重试最多 3 次，城市按顺序轮换：
+          # 第 1 次北京、第 2 次上海、第 3 次回退全国（不指定城市）；
+          # 任一次通即有效；跑满 3 次后按多数裁决：明确不通 >= 2 次剔除，
+          # 接口异常 >= 2 次跳过本环节；422（城市无可用探针）也算接口异常。
           # token 走环境变量 GLOBALPING_TOKEN（secret），未设置则匿名调用。
           GP_API = "https://api.globalping.io/v1/measurements"
           GP_TOKEN = os.environ.get("GLOBALPING_TOKEN", "").strip()
@@ -362,12 +364,18 @@ jobs:
                   h["Authorization"] = f"Bearer {GP_TOKEN}"
               return h
 
-          def gp_post(ip, port):
+          def gp_post(ip, port, city=None):
               # 创建一次测量。返回 measurement id；请求失败/返回异常则返回 None。
+              # city 指定时只用该城市探针；city=None 时用全国 CN 探针（第 3 次回退）。
+              # 422（该城市无可用探针）会抛 HTTPError，被 except 捕获返回 None，算接口异常。
+              if city:
+                  locations = [{"country": "CN", "city": city, "limit": 1}]
+              else:
+                  locations = [{"country": "CN", "limit": 1}]
               body = json.dumps({
                   "type": "ping",
                   "target": ip,
-                  "locations": [{"country": "CN", "limit": 1}],
+                  "locations": locations,
                   "measurementOptions": {"port": port, "protocol": "TCP", "packets": PROBE_PACKETS},
               }).encode()
               req = urllib.request.Request(GP_API, data=body, headers=gp_headers(), method="POST")
@@ -412,30 +420,34 @@ jobs:
                   return "unreachable", None
               return "abnormal", None
 
-          def gp_probe_once(ip, port):
+          def gp_probe_once(ip, port, city=None):
               # 单次探针尝试。返回 ('ok', avg) / ('unreachable', None) / ('abnormal', None)。
-              mid = gp_post(ip, port)
+              mid = gp_post(ip, port, city)
               if not mid:
                   return "abnormal", None
               return gp_poll(mid)
 
           def gp_probe_cn(ip, port):
-              # 中国探针链式重试，最多 3 次；任一次通 → 有效，立即停；
-              # 否则跑满 3 次，按多数裁决：
+              # 中国探针链式重试，最多 3 次，城市按顺序轮换：
+              # 第 1 次北京、第 2 次上海、第 3 次回退全国（不指定城市）。
+              # 任一次通 → 有效，立即停；否则跑满 3 次，按多数裁决：
               #   明确不通 >= 2 次 → 判 unreachable（剔除）；
               #   接口异常 >= 2 次 → 判 abnormal（跳过本环节，不剔除）。
               # 注意：不通/异常到 2 次也不提前停，必须跑满 3 次再裁决，
-              # 这样日志里的次数就是实打实的 3 次结果，不用猜是 2 次还是 3 次。
+              # 这样日志里的次数就是实打实的 3 次结果。3 次是奇数，2 次即过半，
+              # 不可能出现 2:2 打平，裁决一定是唯一的，逻辑闭环。
+              # 422（城市无可用探针）算接口异常。
               # 返回 (status, avg, 不通次数, 接口异常次数)，供日志打印确切次数。
+              cities = ["Beijing", "Shanghai", None]
               unreachable = 0
               abnormal = 0
-              for attempt in (1, 2, 3):
-                  status, avg = gp_probe_once(ip, port)
+              for attempt, city in enumerate(cities, 1):
+                  status, avg = gp_probe_once(ip, port, city)
                   if status == "ok":
                       return "ok", avg, unreachable, abnormal
                   if status == "unreachable":
                       unreachable += 1
-                  else:  # abnormal
+                  else:  # abnormal（含 422）
                       abnormal += 1
                   if attempt < 3:
                       time.sleep(PROBE_SLEEP)
