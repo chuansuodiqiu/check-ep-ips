@@ -59,8 +59,8 @@ env:
   # EXCLUDED_CC 里的国家（二字码，逗号分隔）：地理位置判到这些国家的端点剔除
   EXCLUDED_CIDRS: "162.159.197.0/24,162.159.198.0/24,162.159.199.0/24,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.0/8,169.254.0.0/16,100.64.0.0/10,0.0.0.0/8,192.0.2.0/24,198.51.100.0/24,203.0.113.0/24,198.18.0.0/15,240.0.0.0/4,255.255.255.255/32"
   EXCLUDED_CC: "CN"
-  AD_SUFFIXES_JSON: ${{ vars.AD_SUFFIXES_JSON }}  # 广告后缀数组（JSON 字符串），在仓库 Settings → Variables 里配，不写进 yml
-  AD_FALLBACK: ${{ vars.AD_FALLBACK }}  # 广告用完后的兜底后缀，在仓库 Settings → Variables 里配
+  AD_SUFFIXES_JSON: ${{ vars.AD_SUFFIXES_JSON || secrets.AD_SUFFIXES_JSON }}  # 广告后缀数组（JSON 字符串），在仓库 Settings → Variables 或 Secrets 里配，不写进 yml
+  AD_FALLBACK: ${{ vars.AD_FALLBACK || secrets.AD_FALLBACK }}  # 广告用完后的兜底后缀，在仓库 Settings → Variables 或 Secrets 里配
 
 jobs:
   check:
