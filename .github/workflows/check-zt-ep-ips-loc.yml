@@ -137,8 +137,6 @@ jobs:
           CONFIG = "config.json"
           # 数据源：URL + 该接口对应的 country 字段名
           API_SOURCES = [
-              ("https://ipinfo.io/json", "country"),
-              ("https://api.ip.sb/geoip", "country_code"),
               ("https://ipwho.is/", "country_code"),
               ("https://api.ip2location.io/", "country_code"),
               ("http://ip-api.com/json/", "countryCode"),
