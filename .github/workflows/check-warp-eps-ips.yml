@@ -485,29 +485,35 @@ jobs:
               # 不可能出现 2:2 打平，裁决一定是唯一的，逻辑闭环。
               # 422（城市无可用探针）算接口异常。
               # loss 是裁决那次探针的丢包率（通的那次 / 最后一次高丢包的那次，
-              # 无高丢包则为 None）；lossy 是丢包率 > PROBE_LOSS_MAX 的次数。
-              # 返回 (status, avg, loss, 不通次数, 接口异常次数, 高丢包次数)。
+              # 无高丢包则为 None）。
+              # 返回 (status, avg, loss, attempts)：attempts 是按顺序的每次结果列表，
+              # 每项为 (批次标签如 "1BJ"/"2SH"/"3CN", 结果词 "通"/"不通"/"接口异常"/"丢包", 丢包率)。
+              # 日志按每次打印：1BJ接口异常 2SH接口异常 3CN不通 跳过。
               cities = ["Beijing", "Shanghai", None]
-              unreachable = 0
-              abnormal = 0
-              lossy = 0
+              city_code = {"Beijing": "BJ", "Shanghai": "SH", None: "CN"}  # 日志标签：第几次 + 城市双字母代码
+              attempts = []
+              fail = 0  # 明确不通 + 高丢包的次数
               last_loss = None
               for attempt, city in enumerate(cities, 1):
+                  tag = f"{attempt}{city_code[city]}"
                   status, avg, loss = gp_probe_once(ip, port, city)
                   if status == "ok":
-                      return "ok", avg, loss, unreachable, abnormal, lossy
+                      attempts.append((tag, "通", loss))
+                      return "ok", avg, loss, attempts
                   if status == "lossy":
-                      lossy += 1
+                      attempts.append((tag, "丢包", loss))
+                      fail += 1
                       last_loss = loss
                   elif status == "unreachable":
-                      unreachable += 1
+                      attempts.append((tag, "不通", None))
+                      fail += 1
                   else:  # abnormal（含 422）
-                      abnormal += 1
+                      attempts.append((tag, "接口异常", None))
                   if attempt < 3:
                       time.sleep(PROBE_SLEEP)
-              if unreachable + lossy >= 2:
-                  return "unreachable", None, last_loss, unreachable, abnormal, lossy
-              return "abnormal", None, last_loss, unreachable, abnormal, lossy
+              if fail >= 2:
+                  return "unreachable", None, last_loss, attempts
+              return "abnormal", None, last_loss, attempts
 
           def decide_cc(values):
               # values: 按接口顺序的 country_code（失败为 None）
@@ -707,17 +713,16 @@ jobs:
 
               # ========== 新增：Globalping 中国探针（usque 连通后、地理位置查询前） ==========
               probe_avg = None
-              probe_status, probe_avg, probe_loss, probe_unreach, probe_abnorm, probe_lossy = gp_probe_cn(ip, int(rport))
+              probe_status, probe_avg, probe_loss, probe_attempts = gp_probe_cn(ip, int(rport))
+              _att = []
+              for _tag, _word, _loss in probe_attempts:
+                  if _word == "丢包" and _loss is not None:
+                      _att.append(f"{_tag}丢包（loss={_loss}%）")
+                  else:
+                      _att.append(f"{_tag}{_word}")
+              _att_txt = " ".join(_att)
               if probe_status == "unreachable":
-                  _parts = []
-                  if probe_unreach:
-                      _parts.append(f"不通 {probe_unreach} 次")
-                  if probe_lossy:
-                      _loss_txt = f"丢包>{PROBE_LOSS_TXT}% {probe_lossy} 次" + (f"（loss={probe_loss}%）" if probe_loss is not None else "")
-                      _parts.append(_loss_txt)
-                  if probe_abnorm:
-                      _parts.append(f"接口异常 {probe_abnorm} 次")
-                  print(f"    [FAIL] probe CN: {' + '.join(_parts)}，剔除")
+                  print(f"    [FAIL] probe CN: {_att_txt} 剔除")
                   if curl_proc.poll() is None:
                       curl_proc.kill()
                   try:
@@ -729,16 +734,9 @@ jobs:
                   continue
               if probe_status == "ok":
                   _loss_txt = f"，loss={probe_loss}%" if probe_loss is not None else ""
-                  print(f"    [..] probe CN: 通，avg={probe_avg}ms{_loss_txt}")
+                  print(f"    [..] probe CN: {_att_txt} 有效，avg={probe_avg}ms{_loss_txt}")
               else:
-                  _parts = []
-                  if probe_abnorm:
-                      _parts.append(f"接口异常 {probe_abnorm} 次")
-                  if probe_unreach:
-                      _parts.append(f"不通 {probe_unreach} 次")
-                  if probe_lossy:
-                      _parts.append(f"丢包>{PROBE_LOSS_TXT}% {probe_lossy} 次")
-                  print(f"    [..] probe CN: {' + '.join(_parts)}，跳过探针环节")
+                  print(f"    [..] probe CN: {_att_txt} 跳过")
 
               print("    [..] Connected / early OK, waiting API...")
               if curl_proc.poll() is None:
