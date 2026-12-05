@@ -1,5 +1,5 @@
 # Usque 端点检测 - WARP（本地手动版）
-# 数据源: 仓库根目录 warp-ips-loc.txt（手动维护，每行 ip:port；检测成功后清空并提交）
+# 数据源: 仓库根目录 warp-ips-loc.txt（手动维护，每行 ip:port；跑完后清空并提交（无论有无有效结果））
 # 外部源(可选): EXTERNAL_URL_WARP（secret）拉取的文本，每行 ip:port@备注 | MM-DD HH:MM；只取北京时间 24 小时内的条目，与 warp-ips-loc.txt 去重合并
 # Secret: WARP_CONFIG_JSON = 完整 config.json 文本
 # 手动运行 workflow_dispatch；有效结果写入 ep-warp.txt 并提交到仓库根目录
@@ -26,7 +26,7 @@ env:
   API_TIMEOUT: "6"  # 每个地理位置接口（查国家）的单次查询超时秒数
   API_RETRY: "3"  # 地理位置接口结果不一致时，最多重试次数
   LOCAL_PORT_START: "4000"  # 本地 SOCKS 端口起始号，每个端点依次占一个端口；WARP 从 4000、ZT 从 5000 起，两个流程同时跑不冲突
-  INPUT_FILE: "warp-ips-loc.txt"  # 输入文件（仓库根目录，手动维护，每行 ip:port；检测成功后清空并提交）
+  INPUT_FILE: "warp-ips-loc.txt"  # 输入文件（仓库根目录，手动维护，每行 ip:port；跑完后清空并提交（无论有无有效结果））
   EXTERNAL_URL_WARP: ${{ secrets.EXTERNAL_URL_WARP }}  # 外部源地址（Secret，不公开）：拉取的文本每行 ip:port@备注 | MM-DD HH:MM，只取北京时间 24 小时内的条目
   OUTPUT_FILE: "ep-warp.txt"  # 输出文件（仓库根目录，有效结果写这里并提交）
   USQUE_REPO: "Diniboy1123/usque"  # 下载 usque 工具的 GitHub 仓库（固定用 v3.0.1 版）
@@ -676,26 +676,6 @@ jobs:
 
           results.sort(key=sort_key)
 
-          # 输出时给地区名加上国旗 emoji，未知地区用 🇺🇳
-          def cc_to_flag(cc):
-              return "".join(chr(0x1F1E6 + ord(c) - ord("A")) for c in cc.upper())
-
-          NAME_TO_FLAG = {v: cc_to_flag(k) for k, v in COUNTRY.items()}
-
-          def add_flag(line):
-              # ip:port@NAME  ->  ip:port@🇭🇰 NAME
-              head, sep, tail = line.partition("@")
-              if not sep:
-                  return line
-              name, _, rest = tail.partition("|")
-              name = name.strip()
-              prefix = NAME_TO_FLAG.get(name, "🇺🇳")
-              if rest:
-                  return f"{head}@{prefix} {name} |{rest}"
-              return f"{head}@{prefix} {name}"
-
-          results = [add_flag(line) for line in results]
-
           pathlib.Path(OUTPUT_FILE).parent.mkdir(parents=True, exist_ok=True)
           pathlib.Path(OUTPUT_FILE).write_text("\n".join(results) + "\n", encoding="utf-8")
 
@@ -740,18 +720,19 @@ jobs:
       - name: Commit results to repo
         if: success()
         run: |
-          # 只有检测出有效结果才提交；check_should_commit 由检测脚本写（1=提交，0=跳过）。
-          # 提交时把输入文件写空一起提交（已跑完的数据不再留着）；有效=0 或全部「未知」时不清空。
+          # 无论检测结果如何，跑完都把输入文件写空并提交（已跑完的数据不再留着）；
+          # 只有检测出有效结果时才同时提交输出文件。
           # 注意：不是删除运行环境的临时文件，而是把仓库根目录的输入文件
           # 写空并提交回去——下次运行就不再重复测同一批候选。
-          if [ ! -f check_should_commit ] || [ "$(cat check_should_commit)" != "1" ]; then
-            echo "Skip commit (no valid endpoints or all regions unknown)"
-            exit 0
-          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           : > "$INPUT_FILE"
-          git add "$OUTPUT_FILE" "$INPUT_FILE"
+          git add "$INPUT_FILE"
+          if [ -f check_should_commit ] && [ "$(cat check_should_commit)" = "1" ]; then
+            git add "$OUTPUT_FILE"
+          else
+            echo "No valid endpoints or all regions unknown (output not updated)"
+          fi
           if git diff --cached --quiet; then
             echo "No changes to commit"
             exit 0
