@@ -70,7 +70,7 @@ jobs:
           i=0
           while [ $i -le 3 ]; do
             if curl -fsSL --max-time 30 -A "Mozilla/5.0" "$EXTERNAL_URL_WARP" -o external.txt; then
-              echo "External: external.txt ($(grep -cve '^[[:space:]]*$' external.txt || true) lines)"
+              echo "External source fetched."
               exit 0
             fi
             i=$((i + 1))
