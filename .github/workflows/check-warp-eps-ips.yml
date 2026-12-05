@@ -42,7 +42,7 @@ env:
   WORKER_URL: ${{ secrets.WORKER_URL }}
   WORKERS_API_TOKEN: ${{ secrets.WORKERS_API_TOKEN }}
   GLOBALPING_TOKEN: ${{ secrets.GLOBALPING_TOKEN }}
-  PROBE_PACKETS: "3"
+  PROBE_PACKETS: "15"
   PROBE_POLL_TIMEOUT: "30"
   PROBE_POLL_INTERVAL: "3"
   PROBE_SLEEP: "1"
@@ -310,10 +310,12 @@ jobs:
           # 第 1 次北京、第 2 次上海、第 3 次回退全国（不指定城市）；
           # 任一次通即有效；跑满 3 次后按多数裁决：明确不通 >= 2 次剔除，
           # 接口异常 >= 2 次跳过本环节；422（城市无可用探针）也算接口异常。
+          # 丢包率 > 50% 的那次不算通，按失败计（与“不通”合并计失败次数，
+          # 失败 >= 2 次剔除）；每次探针的 loss 值都打印在日志里。
           # token 走环境变量 GLOBALPING_TOKEN（secret），未设置则匿名调用。
           GP_API = "https://api.globalping.io/v1/measurements"
           GP_TOKEN = os.environ.get("GLOBALPING_TOKEN", "").strip()
-          PROBE_PACKETS = int(os.environ.get("PROBE_PACKETS", "3"))
+          PROBE_PACKETS = int(os.environ.get("PROBE_PACKETS", "15"))
           PROBE_POLL_TIMEOUT = int(os.environ.get("PROBE_POLL_TIMEOUT", "30"))
           PROBE_POLL_INTERVAL = int(os.environ.get("PROBE_POLL_INTERVAL", "3"))
           PROBE_SLEEP = float(os.environ.get("PROBE_SLEEP", "1"))
@@ -391,8 +393,10 @@ jobs:
 
           def gp_poll(mid):
               # 轮询一次测量直到 finished。
-              # 返回 ('ok', avg) / ('unreachable', None) / ('abnormal', None)。
+              # 返回 ('ok', avg, loss) / ('lossy', avg, loss) /
+              #      ('unreachable', None, None) / ('abnormal', None, None)。
               # abnormal = 接口级异常（轮询超时、返回字段异常等），无法确定通不通。
+              # lossy = 通了但丢包率 > 50%，不算通，按失败计；loss 是百分比。
               deadline = time.time() + PROBE_POLL_TIMEOUT
               while time.time() < deadline:
                   time.sleep(PROBE_POLL_INTERVAL)
@@ -404,56 +408,69 @@ jobs:
                   except Exception:
                       continue
                   if not isinstance(data, dict):
-                      return "abnormal", None
+                      return "abnormal", None, None
                   if data.get("status") != "finished":
                       continue
                   results = data.get("results")
                   if not isinstance(results, list) or not results:
-                      return "abnormal", None
+                      return "abnormal", None, None
                   res = results[0] or {}
                   stats = (res.get("result") or {}).get("stats")
                   if not isinstance(stats, dict) or "rcv" not in stats:
-                      return "abnormal", None
+                      return "abnormal", None, None
                   if stats.get("rcv", 0) and stats.get("rcv", 0) > 0:
                       avg = stats.get("avg")
-                      return "ok", (float(avg) if isinstance(avg, (int, float)) else None)
-                  return "unreachable", None
-              return "abnormal", None
+                      avg = float(avg) if isinstance(avg, (int, float)) else None
+                      loss = stats.get("loss")
+                      loss = float(loss) if isinstance(loss, (int, float)) else None
+                      if loss is not None and loss > 50:
+                          return "lossy", avg, loss
+                      return "ok", avg, loss
+                  return "unreachable", None, None
+              return "abnormal", None, None
 
           def gp_probe_once(ip, port, city=None):
-              # 单次探针尝试。返回 ('ok', avg) / ('unreachable', None) / ('abnormal', None)。
+              # 单次探针尝试。返回 ('ok'/'lossy', avg, loss) /
+              # ('unreachable', None, None) / ('abnormal', None, None)。
               mid = gp_post(ip, port, city)
               if not mid:
-                  return "abnormal", None
+                  return "abnormal", None, None
               return gp_poll(mid)
 
           def gp_probe_cn(ip, port):
               # 中国探针链式重试，最多 3 次，城市按顺序轮换：
               # 第 1 次北京、第 2 次上海、第 3 次回退全国（不指定城市）。
               # 任一次通 → 有效，立即停；否则跑满 3 次，按多数裁决：
-              #   明确不通 >= 2 次 → 判 unreachable（剔除）；
+              #   失败（明确不通 + 丢包率 > 50%）>= 2 次 → 判 unreachable（剔除）；
               #   接口异常 >= 2 次 → 判 abnormal（跳过本环节，不剔除）。
               # 注意：不通/异常到 2 次也不提前停，必须跑满 3 次再裁决，
               # 这样日志里的次数就是实打实的 3 次结果。3 次是奇数，2 次即过半，
               # 不可能出现 2:2 打平，裁决一定是唯一的，逻辑闭环。
               # 422（城市无可用探针）算接口异常。
-              # 返回 (status, avg, 不通次数, 接口异常次数)，供日志打印确切次数。
+              # loss 是裁决那次探针的丢包率（通的那次 / 最后一次高丢包的那次，
+              # 无高丢包则为 None）；lossy 是丢包率 > 50% 的次数。
+              # 返回 (status, avg, loss, 不通次数, 接口异常次数, 高丢包次数)。
               cities = ["Beijing", "Shanghai", None]
               unreachable = 0
               abnormal = 0
+              lossy = 0
+              last_loss = None
               for attempt, city in enumerate(cities, 1):
-                  status, avg = gp_probe_once(ip, port, city)
+                  status, avg, loss = gp_probe_once(ip, port, city)
                   if status == "ok":
-                      return "ok", avg, unreachable, abnormal
-                  if status == "unreachable":
+                      return "ok", avg, loss, unreachable, abnormal, lossy
+                  if status == "lossy":
+                      lossy += 1
+                      last_loss = loss
+                  elif status == "unreachable":
                       unreachable += 1
                   else:  # abnormal（含 422）
                       abnormal += 1
                   if attempt < 3:
                       time.sleep(PROBE_SLEEP)
-              if unreachable >= 2:
-                  return "unreachable", None, unreachable, abnormal
-              return "abnormal", None, unreachable, abnormal
+              if unreachable + lossy >= 2:
+                  return "unreachable", None, last_loss, unreachable, abnormal, lossy
+              return "abnormal", None, last_loss, unreachable, abnormal, lossy
 
           def decide_cc(values):
               # values: 按接口顺序的 country_code（失败为 None）
@@ -653,11 +670,14 @@ jobs:
 
               # ========== 新增：Globalping 中国探针（usque 连通后、地理位置查询前） ==========
               probe_avg = None
-              probe_status, probe_avg, probe_unreach, probe_abnorm = gp_probe_cn(ip, int(rport))
+              probe_status, probe_avg, probe_loss, probe_unreach, probe_abnorm, probe_lossy = gp_probe_cn(ip, int(rport))
               if probe_status == "unreachable":
                   _parts = []
                   if probe_unreach:
                       _parts.append(f"不通 {probe_unreach} 次")
+                  if probe_lossy:
+                      _loss_txt = f"丢包>50% {probe_lossy} 次" + (f"（loss={probe_loss}%）" if probe_loss is not None else "")
+                      _parts.append(_loss_txt)
                   if probe_abnorm:
                       _parts.append(f"接口异常 {probe_abnorm} 次")
                   print(f"    [FAIL] probe CN: {' + '.join(_parts)}，剔除")
@@ -671,13 +691,16 @@ jobs:
                   local_port += 1
                   continue
               if probe_status == "ok":
-                  print(f"    [..] probe CN: 通，avg={probe_avg}ms")
+                  _loss_txt = f"，loss={probe_loss}%" if probe_loss is not None else ""
+                  print(f"    [..] probe CN: 通，avg={probe_avg}ms{_loss_txt}")
               else:
                   _parts = []
                   if probe_abnorm:
                       _parts.append(f"接口异常 {probe_abnorm} 次")
                   if probe_unreach:
                       _parts.append(f"不通 {probe_unreach} 次")
+                  if probe_lossy:
+                      _parts.append(f"丢包>50% {probe_lossy} 次")
                   print(f"    [..] probe CN: {' + '.join(_parts)}，跳过探针环节")
 
               print("    [..] Connected / early OK, waiting API...")
