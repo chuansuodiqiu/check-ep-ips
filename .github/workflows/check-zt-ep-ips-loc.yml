@@ -399,8 +399,8 @@ jobs:
                       continue
                   items.append((m.group(1), m.group(2)))
               # 日志只打印符合条件的条数，不打印跳过/过期/格式错误的条数（外部源内容是隐私）。
-              # 24 小时内超过 100 条只取前 100 条（按源文件顺序）。
-              EXTERNAL_KEEP_MAX = 100
+              # 24 小时内超过 50 条只取前 50 条（按源文件顺序）。
+              EXTERNAL_KEEP_MAX = 50
               items = items[:EXTERNAL_KEEP_MAX]
               print(f"    [..] 外部源：{len(items)} 条符合条件（24 小时内）")
               return items
