@@ -28,24 +28,37 @@ permissions:
   contents: write
 
 env:
-  CONNECT_TIMEOUT: "6"
-  API_TIMEOUT: "6"
-  API_RETRY: "3"
-  LOCAL_PORT_START: "4000"
-  PRIMARY_FILE: "warp-ipv4.txt"
-  EXTRA_FILE: "warp-ips.txt"
-  LOCAL_EXTRA_FILE: "ep-warp.txt"
-  PRIMARY_KEY: "warp-ipv4"
-  EXTRA_KEY: "warp-ips"
-  USQUE_REPO: "Diniboy1123/usque"
-  SECRET_NAME: "WARP_CONFIG_JSON"
-  WORKER_URL: ${{ secrets.WORKER_URL }}
-  WORKERS_API_TOKEN: ${{ secrets.WORKERS_API_TOKEN }}
-  GLOBALPING_TOKEN: ${{ secrets.GLOBALPING_TOKEN }}
-  PROBE_PACKETS: "15"
-  PROBE_POLL_TIMEOUT: "30"
-  PROBE_POLL_INTERVAL: "3"
-  PROBE_SLEEP: "1"
+  CONNECT_TIMEOUT: "6"  # usque 连端点后，等待 MASQUE 建连成功的最长秒数，超时判失败
+  API_TIMEOUT: "6"  # 每个地理位置接口（查国家）的单次查询超时秒数
+  API_RETRY: "3"  # 地理位置接口结果不一致时，最多重试次数
+  LOCAL_PORT_START: "4000"  # 本地 SOCKS 端口起始号，每个端点依次占一个端口；WARP 从 4000、ZT 从 5000 起，两个流程同时跑不冲突
+  PRIMARY_FILE: "warp-ipv4.txt"  # 测活后写出的有效端点列表文件名（会覆盖上传到 KV）
+  EXTRA_FILE: "warp-ips.txt"  # 每日提取的候选端点列表文件名（附加数据源）
+  LOCAL_EXTRA_FILE: "ep-warp.txt"  # 仓库里的本地附加源文件，检测成功后写空
+  PRIMARY_KEY: "warp-ipv4"  # KV 里主列表的 key，有效端点存在这里
+  EXTRA_KEY: "warp-ips"  # KV 里候选列表的 key
+  USQUE_REPO: "Diniboy1123/usque"  # 下载 usque 工具的 GitHub 仓库（固定用 v3.0.1 版）
+  SECRET_NAME: "WARP_CONFIG_JSON"  # 存完整 config.json 的 Secret 名（在仓库 Settings → Secrets 里配）
+  WORKER_URL: ${{ secrets.WORKER_URL }}  # 读写 KV 的接口地址（Secret）
+  WORKERS_API_TOKEN: ${{ secrets.WORKERS_API_TOKEN }}  # 调用上面接口的 token（Secret），不要打印到日志
+  GLOBALPING_TOKEN: ${{ secrets.GLOBALPING_TOKEN }}  # Globalping 探针的 token（Secret）；不配就匿名调用，每小时 250 次额度
+  # --- 中国探针（Globalping）配置：改这里就能调探针行为，不用动下面的代码 ---
+  PROBE_PACKETS: "15"        # 每次探针发几个包（1-16）；包越多，丢包率粒度越细（15 个包时一档约 6.7%）
+  PROBE_POLL_TIMEOUT: "30"   # 轮询一次测量结果最多等多少秒，超时算接口异常
+  PROBE_POLL_INTERVAL: "3"   # 轮询间隔，每隔几秒查一次测量结果
+  PROBE_SLEEP: "1"           # 链式重试时，两次尝试之间停几秒（北京→上海→全国）
+  PROBE_LOSS_MAX: "20"       # 丢包率上限（%）；单次探针 loss 超过这个值不算通，按失败计，失败满 2 次剔除
+
+  # --- 排除配置：命中以下两项的端点直接剔除，不测不收录 ---
+  # EXCLUDED_CIDRS 里的网段（逗号分隔）：
+  #   官方 MASQUE 端点：162.159.197.0/24（ZeroTrust）、162.159.198.0/24（WARP）、162.159.199.0/24（WARP+）
+  #   内网 / 保留地址：10.0.0.0/8、172.16.0.0/12、192.168.0.0/16（私有）、127.0.0.0/8（回环）、
+  #     169.254.0.0/16（链路本地）、100.64.0.0/10（CGNAT）、0.0.0.0/8（本机）、
+  #     192.0.2.0/24、198.51.100.0/24、203.0.113.0/24（文档用）、198.18.0.0/15（基准测试）、
+  #     240.0.0.0/4（保留）、255.255.255.255/32（广播）
+  # EXCLUDED_CC 里的国家（二字码，逗号分隔）：地理位置判到这些国家的端点剔除
+  EXCLUDED_CIDRS: "162.159.197.0/24,162.159.198.0/24,162.159.199.0/24,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.0/8,169.254.0.0/16,100.64.0.0/10,0.0.0.0/8,192.0.2.0/24,198.51.100.0/24,203.0.113.0/24,198.18.0.0/15,240.0.0.0/4,255.255.255.255/32"
+  EXCLUDED_CC: "CN"
 
 jobs:
   check:
@@ -134,7 +147,7 @@ jobs:
         id: check
         run: |
           python3 -u << 'PY'
-          import json, os, re, subprocess, time, pathlib, socket, urllib.request, urllib.error
+          import json, os, re, subprocess, time, pathlib, socket, urllib.request, urllib.error, ipaddress
 
           CONNECT_TIMEOUT = int(os.environ.get("CONNECT_TIMEOUT", "5"))
           API_TIMEOUT = int(os.environ.get("API_TIMEOUT", "10"))
@@ -189,7 +202,14 @@ jobs:
           BLACKLIST = [p for p in (parse_blacklist(e) for e in BLACKLIST_IPS) if p]
 
           def is_blacklisted(ip, port):
-              # 按条目段数做前缀匹配；条目带端口时端口也必须一致
+              # 先查 CIDR 排除列表（官方 MASQUE 端点 + 内网/保留地址）
+              try:
+                  ip_obj = ipaddress.ip_address(ip)
+                  if any(ip_obj in net for net in EXCLUDED_NETS):
+                      return True
+              except ValueError:
+                  pass
+              # 再按条目段数做前缀匹配；条目带端口时端口也必须一致
               try:
                   ip_octets = [int(o) for o in ip.split(".")]
               except ValueError:
@@ -310,12 +330,29 @@ jobs:
           # 第 1 次北京、第 2 次上海、第 3 次回退全国（不指定城市）；
           # 任一次通即有效；跑满 3 次后按多数裁决：明确不通 >= 2 次剔除，
           # 接口异常 >= 2 次跳过本环节；422（城市无可用探针）也算接口异常。
-          # 丢包率 > 50% 的那次不算通，按失败计（与“不通”合并计失败次数，
+          # 丢包率 > PROBE_LOSS_MAX 的那次不算通，按失败计（与“不通”合并计失败次数，
           # 失败 >= 2 次剔除）；每次探针的 loss 值都打印在日志里。
           # token 走环境变量 GLOBALPING_TOKEN（secret），未设置则匿名调用。
           GP_API = "https://api.globalping.io/v1/measurements"
           GP_TOKEN = os.environ.get("GLOBALPING_TOKEN", "").strip()
           PROBE_PACKETS = int(os.environ.get("PROBE_PACKETS", "15"))
+          PROBE_LOSS_MAX = float(os.environ.get("PROBE_LOSS_MAX", "20"))
+
+          # 排除配置（头部 env：EXCLUDED_CIDRS / EXCLUDED_CC）
+          def parse_excluded_cidrs(raw):
+              nets = []
+              for part in (raw or "").replace(";", ",").split(","):
+                  part = part.strip()
+                  if not part:
+                      continue
+                  try:
+                      nets.append(ipaddress.ip_network(part, strict=False))
+                  except ValueError:
+                      print(f"    [..] 排除列表里有无效的 CIDR，已跳过：{part}")
+              return nets
+          EXCLUDED_NETS = parse_excluded_cidrs(os.environ.get("EXCLUDED_CIDRS", ""))
+          EXCLUDED_CC_SET = {c.strip().upper() for c in (os.environ.get("EXCLUDED_CC", "") or "").split(",") if c.strip()}
+          PROBE_LOSS_TXT = f"{PROBE_LOSS_MAX:g}"  # 日志里显示的阈值，如 30
           PROBE_POLL_TIMEOUT = int(os.environ.get("PROBE_POLL_TIMEOUT", "30"))
           PROBE_POLL_INTERVAL = int(os.environ.get("PROBE_POLL_INTERVAL", "3"))
           PROBE_SLEEP = float(os.environ.get("PROBE_SLEEP", "1"))
@@ -396,7 +433,7 @@ jobs:
               # 返回 ('ok', avg, loss) / ('lossy', avg, loss) /
               #      ('unreachable', None, None) / ('abnormal', None, None)。
               # abnormal = 接口级异常（轮询超时、返回字段异常等），无法确定通不通。
-              # lossy = 通了但丢包率 > 50%，不算通，按失败计；loss 是百分比。
+              # lossy = 通了但丢包率 > PROBE_LOSS_MAX，不算通，按失败计；loss 是百分比。
               deadline = time.time() + PROBE_POLL_TIMEOUT
               while time.time() < deadline:
                   time.sleep(PROBE_POLL_INTERVAL)
@@ -423,7 +460,7 @@ jobs:
                       avg = float(avg) if isinstance(avg, (int, float)) else None
                       loss = stats.get("loss")
                       loss = float(loss) if isinstance(loss, (int, float)) else None
-                      if loss is not None and loss > 50:
+                      if loss is not None and loss > PROBE_LOSS_MAX:
                           return "lossy", avg, loss
                       return "ok", avg, loss
                   return "unreachable", None, None
@@ -441,14 +478,14 @@ jobs:
               # 中国探针链式重试，最多 3 次，城市按顺序轮换：
               # 第 1 次北京、第 2 次上海、第 3 次回退全国（不指定城市）。
               # 任一次通 → 有效，立即停；否则跑满 3 次，按多数裁决：
-              #   失败（明确不通 + 丢包率 > 50%）>= 2 次 → 判 unreachable（剔除）；
+              #   失败（明确不通 + 丢包率 > PROBE_LOSS_MAX）>= 2 次 → 判 unreachable（剔除）；
               #   接口异常 >= 2 次 → 判 abnormal（跳过本环节，不剔除）。
               # 注意：不通/异常到 2 次也不提前停，必须跑满 3 次再裁决，
               # 这样日志里的次数就是实打实的 3 次结果。3 次是奇数，2 次即过半，
               # 不可能出现 2:2 打平，裁决一定是唯一的，逻辑闭环。
               # 422（城市无可用探针）算接口异常。
               # loss 是裁决那次探针的丢包率（通的那次 / 最后一次高丢包的那次，
-              # 无高丢包则为 None）；lossy 是丢包率 > 50% 的次数。
+              # 无高丢包则为 None）；lossy 是丢包率 > PROBE_LOSS_MAX 的次数。
               # 返回 (status, avg, loss, 不通次数, 接口异常次数, 高丢包次数)。
               cities = ["Beijing", "Shanghai", None]
               unreachable = 0
@@ -564,7 +601,7 @@ jobs:
           items = [(ip, port) for ip, port in items if not is_blacklisted(ip, port)]
           skipped = original_count - len(items)
           if skipped:
-              print(f"Skipped {skipped} endpoints from blacklist")
+              print(f"Skipped {skipped} endpoints from blacklist (excluded CIDRs / manual entries)")
 
           print(f"Total endpoints to test: {len(items)}")
           results = []
@@ -676,7 +713,7 @@ jobs:
                   if probe_unreach:
                       _parts.append(f"不通 {probe_unreach} 次")
                   if probe_lossy:
-                      _loss_txt = f"丢包>50% {probe_lossy} 次" + (f"（loss={probe_loss}%）" if probe_loss is not None else "")
+                      _loss_txt = f"丢包>{PROBE_LOSS_TXT}% {probe_lossy} 次" + (f"（loss={probe_loss}%）" if probe_loss is not None else "")
                       _parts.append(_loss_txt)
                   if probe_abnorm:
                       _parts.append(f"接口异常 {probe_abnorm} 次")
@@ -700,7 +737,7 @@ jobs:
                   if probe_unreach:
                       _parts.append(f"不通 {probe_unreach} 次")
                   if probe_lossy:
-                      _parts.append(f"丢包>50% {probe_lossy} 次")
+                      _parts.append(f"丢包>{PROBE_LOSS_TXT}% {probe_lossy} 次")
                   print(f"    [..] probe CN: {' + '.join(_parts)}，跳过探针环节")
 
               print("    [..] Connected / early OK, waiting API...")
@@ -736,15 +773,19 @@ jobs:
                   if new_cc is not None:
                       cc = new_cc
 
-              if cc:
-                  name = country_name(cc)
-                  print(f"    [OK] {mask_ip(ip)}:{rport}  ->  {name} ({cc})")
+              # 地理位置在排除国家列表里（如 CN）→ 剔除，不收录
+              if cc and cc.upper() in EXCLUDED_CC_SET:
+                  print(f"    [DROP] {mask_ip(ip)}:{rport}  ->  {country_name(cc)} ({cc})，在排除国家列表里，剔除")
               else:
-                  name = "未知"
-                  print(f"    [OK] {mask_ip(ip)}:{rport}  ->  未知 (API failed, MASQUE connected)")
+                  if cc:
+                      name = country_name(cc)
+                      print(f"    [OK] {mask_ip(ip)}:{rport}  ->  {name} ({cc})")
+                  else:
+                      name = "未知"
+                      print(f"    [OK] {mask_ip(ip)}:{rport}  ->  未知 (API failed, MASQUE connected)")
 
-              results.append(f"{ip}:{rport}@{name} | {ip} | {rport} | MASQUE导航")           
-              probe_latency[(ip, rport)] = probe_avg
+                  results.append(f"{ip}:{rport}@{name} | {ip} | {rport} | MASQUE导航")
+                  probe_latency[(ip, rport)] = probe_avg
 
               try:
                   logf.close()
