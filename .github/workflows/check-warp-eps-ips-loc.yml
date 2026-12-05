@@ -137,6 +137,8 @@ jobs:
           CONFIG = "config.json"
           # 数据源：URL + 该接口对应的 country 字段名
           API_SOURCES = [
+              ("https://ipinfo.io/json", "country"),
+              ("https://api.ip.sb/geoip", "country_code"),
               ("https://ipwho.is/", "country_code"),
               ("https://api.ip2location.io/", "country_code"),
               ("http://ip-api.com/json/", "countryCode"),
@@ -587,7 +589,7 @@ jobs:
                       name = "未知"
                       print(f"    [OK] {mask_ip(ip)}:{rport}  ->  未知 (API failed, MASQUE connected)")
 
-                  results.append(f"{ip}:{rport}@{name} | {ip} | {rport} | MASQUE导航")
+                  results.append(f"{ip}:{rport}@{name}")
 
               try:
                   logf.close()
@@ -676,36 +678,6 @@ jobs:
 
           results.sort(key=sort_key)
 
-          # 广告后缀数组：从第二行起依次套用，数组用完/未定义则用兜底 MASQUE导航
-          AD_SUFFIXES = [
-              "MASQUE导航网",
-              "masque.pages.dev",
-              "分享给你的朋友",
-              "欢迎投稿端点",
-              "推荐Usque",
-          ]
-          AD_FALLBACK = "不要测速！"
-
-          # 后缀规则：第一行=时间，第二行起=广告后缀
-          if results:
-              import datetime
-              bj_now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8)))
-              time_str = bj_now.strftime("%m-%d %H:%M")
-
-              # 第一行
-              first = results[0]
-              parts = first.rsplit("|", 1)
-              if len(parts) == 2:
-                  results[0] = parts[0] + f"| WARP {time_str}"
-
-              # 第二行起：依次使用广告后缀，未定义则兜底
-              for i in range(1, len(results)):
-                  ad_idx = i - 1
-                  suffix = AD_SUFFIXES[ad_idx] if ad_idx < len(AD_SUFFIXES) else AD_FALLBACK
-                  parts = results[i].rsplit("|", 1)
-                  if len(parts) == 2:
-                      results[i] = parts[0] + f"| {suffix}"
-
           # 输出时给地区名加上国旗 emoji，未知地区用 🇺🇳
           def cc_to_flag(cc):
               return "".join(chr(0x1F1E6 + ord(c) - ord("A")) for c in cc.upper())
@@ -713,14 +685,16 @@ jobs:
           NAME_TO_FLAG = {v: cc_to_flag(k) for k, v in COUNTRY.items()}
 
           def add_flag(line):
-              # ip:port@NAME | ip | port | tag  ->  ip:port@🇭🇰 NAME | ip | port | tag
+              # ip:port@NAME  ->  ip:port@🇭🇰 NAME
               head, sep, tail = line.partition("@")
               if not sep:
                   return line
               name, _, rest = tail.partition("|")
               name = name.strip()
               prefix = NAME_TO_FLAG.get(name, "🇺🇳")
-              return f"{head}@{prefix} {name} |{rest}"
+              if rest:
+                  return f"{head}@{prefix} {name} |{rest}"
+              return f"{head}@{prefix} {name}"
 
           results = [add_flag(line) for line in results]
 

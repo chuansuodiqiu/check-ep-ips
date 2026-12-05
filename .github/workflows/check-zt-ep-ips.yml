@@ -59,6 +59,8 @@ env:
   # EXCLUDED_CC 里的国家（二字码，逗号分隔）：地理位置判到这些国家的端点剔除
   EXCLUDED_CIDRS: "162.159.197.0/24,162.159.198.0/24,162.159.199.0/24,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.0/8,169.254.0.0/16,100.64.0.0/10,0.0.0.0/8,192.0.2.0/24,198.51.100.0/24,203.0.113.0/24,198.18.0.0/15,240.0.0.0/4,255.255.255.255/32"
   EXCLUDED_CC: "CN"
+  AD_SUFFIXES_JSON: ${{ vars.AD_SUFFIXES_JSON }}  # 广告后缀数组（JSON 字符串），在仓库 Settings → Variables 里配，不写进 yml
+  AD_FALLBACK: ${{ vars.AD_FALLBACK }}  # 广告用完后的兜底后缀，在仓库 Settings → Variables 里配
 
 jobs:
   check:
@@ -782,7 +784,7 @@ jobs:
                       name = "未知"
                       print(f"    [OK] {mask_ip(ip)}:{rport}  ->  未知 (API failed, MASQUE connected)")
 
-                  results.append(f"{ip}:{rport}@{name} | {ip} | {rport} | MASQUE导航")
+                  results.append(f"{ip}:{rport}@{name} | {ip} | {rport} |")
                   probe_latency[(ip, rport)] = probe_avg
 
               try:
@@ -884,18 +886,14 @@ jobs:
 
           results.sort(key=sort_key)
 
-          # 广告后缀数组：放到最后面的端点，自上而下排列；广告不够时前面的端点用兜底 MASQUE导航，广告多于端点时截掉多余的广告
-          AD_SUFFIXES = [
-              "MASQUE导航网",
-              "masque.pages.dev",
-              "分享给你的朋友",
-              "欢迎投稿端点",
-              "推荐Usque",
-              "不要测速！",
-              "否则都卡！",
-              "不要测速！",
-          ]
-          AD_FALLBACK = "MASQUE导航"
+          # 广告后缀数组与兜底：从环境变量读（仓库 Variables 里配），不写进 yml，避免关键字被搜索到
+          try:
+              AD_SUFFIXES = json.loads(os.environ.get("AD_SUFFIXES_JSON", "") or "[]")
+          except Exception:
+              AD_SUFFIXES = []
+          if not isinstance(AD_SUFFIXES, list):
+              AD_SUFFIXES = []
+          AD_FALLBACK = os.environ.get("AD_FALLBACK", "")
 
           # 后缀规则：第一行=时间，广告后缀在最后面的端点，其余行用兜底
           if results:
@@ -920,7 +918,10 @@ jobs:
                       suffix = AD_FALLBACK
                   parts = results[i].rsplit("|", 1)
                   if len(parts) == 2:
-                      results[i] = parts[0] + f"| {suffix}"
+                      if suffix:
+                          results[i] = parts[0] + f"| {suffix}"
+                      else:
+                          results[i] = parts[0].rstrip()
 
           # 输出时给地区名加上国旗 emoji，未知地区用 🇺🇳
           def cc_to_flag(cc):
