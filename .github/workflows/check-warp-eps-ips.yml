@@ -12,7 +12,7 @@
 # 探针环节：usque 连通后、地理位置查询前，用 Globalping 中国探针（CN，limit=1）测 IP:端口；
 #   链式重试最多 3 次（第 1 次不通才做第 2 次，第 2 次不通才做第 3 次），通了记 avg 延迟；
 #   按多数裁决：明确不通 >= 2 次则剔除；接口异常 >= 2 次则跳过本环节。
-#   最终按国家分组、组内按延迟从低到高，每国只留最低前 10 个；国家顺序仍按 PRIORITY 数组。
+#   最终按国家分组、组内按延迟从低到高，每国只留最低前 15 个；国家顺序仍按 PRIORITY 数组。
 # Secret: GLOBALPING_TOKEN = Globalping API token（可选，未设置则匿名调用，250 次/小时；有 token 500 次/小时）
 # 额度可见性：日志只打印是否走 token 和本小时剩余额度（X-RateLimit-Remaining），绝不打印 token 本身。
 
@@ -420,26 +420,28 @@ jobs:
               return gp_poll(mid)
 
           def gp_probe_cn(ip, port):
-              # 中国探针链式重试，最多 3 次；任一次通 → 有效；按多数裁决：
+              # 中国探针链式重试，最多 3 次；任一次通 → 有效，立即停；
+              # 否则跑满 3 次，按多数裁决：
               #   明确不通 >= 2 次 → 判 unreachable（剔除）；
               #   接口异常 >= 2 次 → 判 abnormal（跳过本环节，不剔除）。
+              # 注意：不通/异常到 2 次也不提前停，必须跑满 3 次再裁决，
+              # 这样日志里的次数就是实打实的 3 次结果，不用猜是 2 次还是 3 次。
+              # 返回 (status, avg, 不通次数, 接口异常次数)，供日志打印确切次数。
               unreachable = 0
               abnormal = 0
               for attempt in (1, 2, 3):
                   status, avg = gp_probe_once(ip, port)
                   if status == "ok":
-                      return "ok", avg
+                      return "ok", avg, unreachable, abnormal
                   if status == "unreachable":
                       unreachable += 1
-                      if unreachable >= 2:
-                          return "unreachable", None
                   else:  # abnormal
                       abnormal += 1
-                      if abnormal >= 2:
-                          return "abnormal", None
                   if attempt < 3:
                       time.sleep(PROBE_SLEEP)
-              return "abnormal", None
+              if unreachable >= 2:
+                  return "unreachable", None, unreachable, abnormal
+              return "abnormal", None, unreachable, abnormal
 
           def decide_cc(values):
               # values: 按接口顺序的 country_code（失败为 None）
@@ -639,9 +641,14 @@ jobs:
 
               # ========== 新增：Globalping 中国探针（usque 连通后、地理位置查询前） ==========
               probe_avg = None
-              probe_status, probe_avg = gp_probe_cn(ip, int(rport))
+              probe_status, probe_avg, probe_unreach, probe_abnorm = gp_probe_cn(ip, int(rport))
               if probe_status == "unreachable":
-                  print("    [FAIL] probe CN: 多数明确不通（>=2 次），剔除")
+                  _parts = []
+                  if probe_unreach:
+                      _parts.append(f"不通 {probe_unreach} 次")
+                  if probe_abnorm:
+                      _parts.append(f"接口异常 {probe_abnorm} 次")
+                  print(f"    [FAIL] probe CN: {' + '.join(_parts)}，剔除")
                   if curl_proc.poll() is None:
                       curl_proc.kill()
                   try:
@@ -654,7 +661,12 @@ jobs:
               if probe_status == "ok":
                   print(f"    [..] probe CN: 通，avg={probe_avg}ms")
               else:
-                  print("    [..] probe CN: 接口异常，跳过探针环节")
+                  _parts = []
+                  if probe_abnorm:
+                      _parts.append(f"接口异常 {probe_abnorm} 次")
+                  if probe_unreach:
+                      _parts.append(f"不通 {probe_unreach} 次")
+                  print(f"    [..] probe CN: {' + '.join(_parts)}，跳过探针环节")
 
               print("    [..] Connected / early OK, waiting API...")
               if curl_proc.poll() is None:
@@ -762,7 +774,7 @@ jobs:
 
           results = final_results
 
-          # ========== 新增：按国家分组，组内按探针延迟从低到高，每国只留最低前 10 个 ==========
+          # ========== 新增：按国家分组，组内按探针延迟从低到高，每国只留最低前 15 个 ==========
           # 延迟为 None（探针接口异常跳过）排在组内最后；国家顺序仍由下面 PRIORITY 数组定。
           _by_region = {}
           for _line in results:
@@ -781,7 +793,7 @@ jobs:
           results = []
           for _region, _lines in _by_region.items():
               _lines.sort(key=_lat_key)
-              results.extend(_lines[:10])
+              results.extend(_lines[:15])
 
           # ========== 需求1：最终排序（相同地区挨在一起，优先顺序：日本 > 韩国 > 新加坡 > 香港） ==========
           PRIORITY = {
