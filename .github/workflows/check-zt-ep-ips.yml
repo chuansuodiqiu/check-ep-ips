@@ -869,7 +869,7 @@ jobs:
           results = []
           for _region, _lines in _by_region.items():
               _lines.sort(key=_lat_key)
-              results.extend(_lines[:20])
+              results.extend(_lines[:15])
 
           # ========== 需求1：最终排序（相同地区挨在一起，优先顺序：日本 > 韩国 > 新加坡 > 香港） ==========
           PRIORITY = {
