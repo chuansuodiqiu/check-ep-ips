@@ -554,8 +554,6 @@ jobs:
               if now is None:
                   now = datetime.now(bj)
               items = []
-              expired = 0
-              bad = 0
               for line in text.splitlines():
                   if not line.strip():
                       continue
@@ -563,27 +561,21 @@ jobs:
                   head, sep, date_part = line.rpartition("|")
                   m = re.match(r"\s*([^:@\s]+):(\d+)", head if sep else line)
                   if not m:
-                      bad += 1
                       continue
                   if not sep:
-                      bad += 1  # 没有日期，无法判断 24 小时，跳过
-                      continue
+                      continue  # 没有日期，无法判断 24 小时，跳过
                   try:
                       dt = datetime.strptime(date_part.strip(), "%m-%d %H:%M")
                       dt = dt.replace(year=now.year, tzinfo=bj)
                       if dt > now:
                           dt = dt.replace(year=now.year - 1)  # 跨年：去年
                   except ValueError:
-                      bad += 1
                       continue
                   if dt > now or (now - dt) > timedelta(hours=24):
-                      expired += 1
                       continue
                   items.append((m.group(1), m.group(2)))
-              if expired:
-                  print(f"    [..] 外部源：{expired} 条超过 24 小时，已跳过")
-              if bad:
-                  print(f"    [..] 外部源：{bad} 行格式不对，已跳过")
+              # 日志只打印符合条件的条数，不打印跳过/过期/格式错误的条数（外部源内容是隐私）。
+              print(f"    [..] 外部源：{len(items)} 条符合条件（24 小时内）")
               return items
 
           # 读取本地输入文件（手动维护，只读不写，不改动其中内容）
@@ -607,9 +599,9 @@ jobs:
                           items.append(it)
                           seen.add(it)
                           added += 1
-                  print(f"Merged external source: +{added} unique (raw {len(external_items)})")
+                  print(f"Merged external source: +{added} unique")
               else:
-                  print("External source is empty or all entries expired, ignore")
+                  print("External source: no entries merged")
           else:
               print("External source not found, ignore")
 
