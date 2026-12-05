@@ -1,9 +1,10 @@
 # Usque 端点检测 - WARP（本地手动版）
-# 数据源: 仓库根目录 ips.txt（手动维护，每行 ip:port；只读，不会被删除或改写）
-# 外部源(可选): EXTERNAL_URL_WARP（secret）拉取的文本，每行 ip:port@备注 | MM-DD HH:MM；只取北京时间 24 小时内的条目，与 ips.txt 去重合并
+# 数据源: 仓库根目录 warp-ips-loc.txt（手动维护，每行 ip:port；检测成功后清空并提交）
+# 外部源(可选): EXTERNAL_URL_WARP（secret）拉取的文本，每行 ip:port@备注 | MM-DD HH:MM；只取北京时间 24 小时内的条目，与 warp-ips-loc.txt 去重合并
 # Secret: WARP_CONFIG_JSON = 完整 config.json 文本
 # 手动运行 workflow_dispatch；有效结果写入 ep-warp.txt 并提交到仓库根目录
-# 有效=0 或 全部「未知」则不提交（不改动 ep-warp.txt）
+# 检测成功后清空 warp-ips-loc.txt 并一起提交（已跑完的数据不再留着，下次手动加新的再跑）
+# 有效=0 或 全部「未知」则不提交（不改动 ep-warp.txt，也不清空 warp-ips-loc.txt）
 # 不访问任何远端数据源，不需要 WORKER_URL / WORKERS_API_TOKEN
 # 探针环节：usque 连通后、地理位置查询前，用 Globalping 中国探针（CN，limit=1）测 IP:端口；
 #   链式重试最多 3 次，城市按顺序轮换（北京→上海→回退全国），通了记 avg 延迟；
@@ -30,7 +31,7 @@ env:
   API_TIMEOUT: "6"  # 每个地理位置接口（查国家）的单次查询超时秒数
   API_RETRY: "3"  # 地理位置接口结果不一致时，最多重试次数
   LOCAL_PORT_START: "4000"  # 本地 SOCKS 端口起始号，每个端点依次占一个端口；WARP 从 4000、ZT 从 5000 起，两个流程同时跑不冲突
-  INPUT_FILE: "ips.txt"  # 输入文件（仓库根目录，手动维护，每行 ip:port；只读，不改动）
+  INPUT_FILE: "warp-ips-loc.txt"  # 输入文件（仓库根目录，手动维护，每行 ip:port；检测成功后清空并提交）
   EXTERNAL_URL_WARP: ${{ secrets.EXTERNAL_URL_WARP }}  # 外部源地址（Secret，不公开）：拉取的文本每行 ip:port@备注 | MM-DD HH:MM，只取北京时间 24 小时内的条目
   OUTPUT_FILE: "ep-warp.txt"  # 输出文件（仓库根目录，有效结果写这里并提交）
   USQUE_REPO: "Diniboy1123/usque"  # 下载 usque 工具的 GitHub 仓库（固定用 v3.0.1 版）
@@ -71,7 +72,7 @@ jobs:
 
       - name: Fetch external source
         run: |
-          # 外部源（EXTERNAL_URL_WARP，secret）：拉取失败或未配置时不失败，写空文件继续跑 ips.txt。
+          # 外部源（EXTERNAL_URL_WARP，secret）：拉取失败或未配置时不失败，写空文件继续跑 warp-ips-loc.txt。
           # URL 本身不打印到日志。
           : > external.txt
           if [ -z "$EXTERNAL_URL_WARP" ]; then
@@ -88,7 +89,7 @@ jobs:
             [ $i -le 3 ] && sleep 2
           done
           : > external.txt
-          echo "拉取外部源失败（已重试 3 次），跳过外部源，继续跑 ips.txt。"
+          echo "拉取外部源失败（已重试 3 次），跳过外部源，继续跑 warp-ips-loc.txt。"
 
       - name: Write config.json from secret
         env:
@@ -142,7 +143,7 @@ jobs:
           API_TIMEOUT = int(os.environ.get("API_TIMEOUT", "10"))
           API_RETRY = int(os.environ.get("API_RETRY", "2"))
           LOCAL_PORT = int(os.environ.get("LOCAL_PORT_START", "5000"))
-          INPUT_FILE = os.environ.get("INPUT_FILE", "ips.txt")
+          INPUT_FILE = os.environ.get("INPUT_FILE", "warp-ips-loc.txt")
           OUTPUT_FILE = os.environ.get("OUTPUT_FILE", "ep-warp.txt")
           USQUE = os.path.abspath("./usque")
           CONFIG = "config.json"
@@ -593,7 +594,7 @@ jobs:
           items = parse_ip_port_lines(primary_text)
           print(f"Loaded {len(items)} endpoints from {INPUT_FILE}")
           # 外部源（EXTERNAL_URL_WARP 拉取的文本）：只取北京时间 24 小时内的条目，
-          # 与 ips.txt 去重（ip:端口完全相同视为重复，只保留一条）。
+          # 与 warp-ips-loc.txt 去重（ip:端口完全相同视为重复，只保留一条）。
           external_path = pathlib.Path("external.txt")
           if external_path.is_file():
               external_text = external_path.read_text(encoding="utf-8", errors="ignore")
@@ -998,19 +999,23 @@ jobs:
       - name: Commit results to repo
         if: success()
         run: |
-          # 只有检测出有效结果才提交；check_should_commit 由检测脚本写（1=提交，0=跳过）
+          # 只有检测出有效结果才提交；check_should_commit 由检测脚本写（1=提交，0=跳过）。
+          # 提交时把输入文件写空一起提交（已跑完的数据不再留着）；有效=0 或全部「未知」时不清空。
+          # 注意：不是删除运行环境的临时文件，而是把仓库根目录的输入文件
+          # 写空并提交回去——下次运行就不再重复测同一批候选。
           if [ ! -f check_should_commit ] || [ "$(cat check_should_commit)" != "1" ]; then
             echo "Skip commit (no valid endpoints or all regions unknown)"
             exit 0
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add "$OUTPUT_FILE"
+          : > "$INPUT_FILE"
+          git add "$OUTPUT_FILE" "$INPUT_FILE"
           if git diff --cached --quiet; then
             echo "No changes to commit"
             exit 0
           fi
-          git commit -m "chore: update ${OUTPUT_FILE} $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          git commit -m "chore: update ${OUTPUT_FILE}, clear ${INPUT_FILE} after check $(date -u +%Y-%m-%dT%H:%M:%SZ)"
           BRANCH="${GITHUB_REF_NAME}"
           git pull --rebase origin "$BRANCH" || true
           git push origin "HEAD:$BRANCH"
