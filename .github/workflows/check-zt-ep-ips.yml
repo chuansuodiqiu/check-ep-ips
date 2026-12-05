@@ -892,7 +892,7 @@ jobs:
               "欢迎投稿端点",
               "推荐Usque",
           ]
-          AD_FALLBACK = "MASQUE导航"
+          AD_FALLBACK = "不要测速！"
 
           # 后缀规则：第一行=时间，第二行起=广告后缀
           if results:
