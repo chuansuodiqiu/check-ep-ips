@@ -9,6 +9,11 @@
 # 安全规则：提交前先读回当前值做临时备份，提交后读回校验；读/写失败最多重试 3 次；
 # 校验不通过则回退到备份。API 地址和 token 只走环境变量，绝不打印到日志。
 # 日志里的 IP 只显示前两段和最后一段，第三段打码，如 83.229.*.16。
+# 探针环节：usque 连通后、地理位置查询前，用 Globalping 中国探针（CN，limit=1）测 IP:端口；
+#   链式重试最多 3 次（第 1 次不通才做第 2 次，第 2 次不通才做第 3 次），通了记 avg 延迟；
+#   接口异常（额度/服务/字段/超时）则跳过本环节；3 次都明确不通才剔除。
+#   最终按国家分组、组内按延迟从低到高，每国只留最低前 10 个；国家顺序仍按 PRIORITY 数组。
+# Secret: GLOBALPING_TOKEN = Globalping API token（可选，未设置则匿名调用，250 次/小时；有 token 500 次/小时）
 
 name: check-zt-ep-ips
 
@@ -35,6 +40,11 @@ env:
   SECRET_NAME: "ZT_CONFIG_JSON"
   WORKER_URL: ${{ secrets.WORKER_URL }}
   WORKERS_API_TOKEN: ${{ secrets.WORKERS_API_TOKEN }}
+  GLOBALPING_TOKEN: ${{ secrets.GLOBALPING_TOKEN }}
+  PROBE_PACKETS: "3"
+  PROBE_POLL_TIMEOUT: "30"
+  PROBE_POLL_INTERVAL: "3"
+  PROBE_SLEEP: "1"
 
 jobs:
   check:
@@ -123,7 +133,7 @@ jobs:
         id: check
         run: |
           python3 -u << 'PY'
-          import json, os, re, subprocess, time, pathlib, socket
+          import json, os, re, subprocess, time, pathlib, socket, urllib.request, urllib.error
 
           CONNECT_TIMEOUT = int(os.environ.get("CONNECT_TIMEOUT", "5"))
           API_TIMEOUT = int(os.environ.get("API_TIMEOUT", "10"))
@@ -294,6 +304,93 @@ jobs:
               except Exception:
                   return ""
 
+          # ========== 新增：Globalping 中国探针 ==========
+          # 只用 CN 探针，每次请求 limit=1；链式重试最多 3 次（第 1 次不通才做第 2 次，
+          # 第 2 次不通才做第 3 次）；接口异常则跳过本环节；3 次都明确不通才剔除。
+          # token 走环境变量 GLOBALPING_TOKEN（secret），未设置则匿名调用。
+          GP_API = "https://api.globalping.io/v1/measurements"
+          GP_TOKEN = os.environ.get("GLOBALPING_TOKEN", "").strip()
+          PROBE_PACKETS = int(os.environ.get("PROBE_PACKETS", "3"))
+          PROBE_POLL_TIMEOUT = int(os.environ.get("PROBE_POLL_TIMEOUT", "30"))
+          PROBE_POLL_INTERVAL = int(os.environ.get("PROBE_POLL_INTERVAL", "3"))
+          PROBE_SLEEP = float(os.environ.get("PROBE_SLEEP", "1"))
+
+          def gp_headers():
+              h = {"Content-Type": "application/json"}
+              if GP_TOKEN:
+                  h["Authorization"] = f"Bearer {GP_TOKEN}"
+              return h
+
+          def gp_post(ip, port):
+              # 创建一次测量。返回 measurement id；请求失败/返回异常则返回 None。
+              body = json.dumps({
+                  "type": "ping",
+                  "target": ip,
+                  "locations": [{"country": "CN", "limit": 1}],
+                  "measurementOptions": {"port": port, "protocol": "TCP", "packets": PROBE_PACKETS},
+              }).encode()
+              req = urllib.request.Request(GP_API, data=body, headers=gp_headers(), method="POST")
+              try:
+                  with urllib.request.urlopen(req, timeout=15) as r:
+                      data = json.loads(r.read().decode())
+              except Exception:
+                  return None
+              mid = data.get("id") if isinstance(data, dict) else None
+              return mid if isinstance(mid, str) and mid else None
+
+          def gp_poll(mid):
+              # 轮询一次测量直到 finished。
+              # 返回 ('ok', avg) / ('unreachable', None) / ('abnormal', None)。
+              # abnormal = 接口级异常（轮询超时、返回字段异常等），无法确定通不通。
+              deadline = time.time() + PROBE_POLL_TIMEOUT
+              while time.time() < deadline:
+                  time.sleep(PROBE_POLL_INTERVAL)
+                  try:
+                      req = urllib.request.Request(f"{GP_API}/{mid}", headers=gp_headers(), method="GET")
+                      with urllib.request.urlopen(req, timeout=15) as r:
+                          data = json.loads(r.read().decode())
+                  except Exception:
+                      continue
+                  if not isinstance(data, dict):
+                      return "abnormal", None
+                  if data.get("status") != "finished":
+                      continue
+                  results = data.get("results")
+                  if not isinstance(results, list) or not results:
+                      return "abnormal", None
+                  res = results[0] or {}
+                  stats = (res.get("result") or {}).get("stats")
+                  if not isinstance(stats, dict) or "rcv" not in stats:
+                      return "abnormal", None
+                  if stats.get("rcv", 0) and stats.get("rcv", 0) > 0:
+                      avg = stats.get("avg")
+                      return "ok", (float(avg) if isinstance(avg, (int, float)) else None)
+                  return "unreachable", None
+              return "abnormal", None
+
+          def gp_probe_once(ip, port):
+              # 单次探针尝试。返回 ('ok', avg) / ('unreachable', None) / ('abnormal', None)。
+              mid = gp_post(ip, port)
+              if not mid:
+                  return "abnormal", None
+              return gp_poll(mid)
+
+          def gp_probe_cn(ip, port):
+              # 中国探针链式重试：第一次不通才做第二次，第二次不通才做第三次。
+              # 任一次接口异常 → 整体判 abnormal（跳过本环节，不剔除）；
+              # 三次都明确不通 → 判 unreachable（剔除）。
+              last = "abnormal"
+              for attempt in (1, 2, 3):
+                  status, avg = gp_probe_once(ip, port)
+                  if status == "ok":
+                      return "ok", avg
+                  if status == "abnormal":
+                      return "abnormal", None
+                  last = "unreachable"
+                  if attempt < 3:
+                      time.sleep(PROBE_SLEEP)
+              return last, None
+
           def decide_cc(values):
               # values: 按接口顺序的 country_code（失败为 None）
               # 返回 (结果, 是否需要重试)
@@ -390,6 +487,7 @@ jobs:
 
           print(f"Total endpoints to test: {len(items)}")
           results = []
+          probe_latency = {}  # (ip, port) -> 探针 avg 延迟 ms；None 表示探针接口异常跳过
           local_port = LOCAL_PORT
 
           for idx, (ip, rport) in enumerate(items, 1):
@@ -489,6 +587,25 @@ jobs:
                   local_port += 1
                   continue
 
+              # ========== 新增：Globalping 中国探针（usque 连通后、地理位置查询前） ==========
+              probe_avg = None
+              probe_status, probe_avg = gp_probe_cn(ip, int(rport))
+              if probe_status == "unreachable":
+                  print("    [FAIL] probe CN: 3 次均明确不通，剔除")
+                  if curl_proc.poll() is None:
+                      curl_proc.kill()
+                  try:
+                      logf.close()
+                  except Exception:
+                      pass
+                  stop_usque()
+                  local_port += 1
+                  continue
+              if probe_status == "ok":
+                  print(f"    [..] probe CN: 通，avg={probe_avg}ms")
+              else:
+                  print("    [..] probe CN: 接口异常，跳过探针环节")
+
               print("    [..] Connected / early OK, waiting API...")
               if curl_proc.poll() is None:
                   try:
@@ -530,6 +647,7 @@ jobs:
                   print(f"    [OK] {mask_ip(ip)}:{rport}  ->  未知 (API failed, MASQUE connected)")
 
               results.append(f"{ip}:{rport}@{name} | {ip} | {rport} | MASQUE导航")           
+              probe_latency[(ip, rport)] = probe_avg
 
               try:
                   logf.close()
@@ -593,6 +711,27 @@ jobs:
 
           results = final_results
 
+          # ========== 新增：按国家分组，组内按探针延迟从低到高，每国只留最低前 10 个 ==========
+          # 延迟为 None（探针接口异常跳过）排在组内最后；国家顺序仍由下面 PRIORITY 数组定。
+          _by_region = {}
+          for _line in results:
+              _by_region.setdefault(region_of(_line), []).append(_line)
+
+          def _lat_key(_line):
+              try:
+                  _left = _line.split("|", 1)[0].strip()
+                  _ip_port = _left.split("@", 1)[0].strip()
+                  _ip, _port = _ip_port.split(":", 1)
+                  _avg = probe_latency.get((_ip, _port))
+              except Exception:
+                  _avg = None
+              return (1, 0) if _avg is None else (0, _avg)
+
+          results = []
+          for _region, _lines in _by_region.items():
+              _lines.sort(key=_lat_key)
+              results.extend(_lines[:10])
+
           # ========== 需求1：最终排序（相同地区挨在一起，优先顺序：日本 > 韩国 > 新加坡 > 香港） ==========
           PRIORITY = {
               "日本": 0,
@@ -604,7 +743,7 @@ jobs:
           def sort_key(line):
               region = region_of(line)
               prio = PRIORITY.get(region, 100)  # 其它地区排后面
-              return (prio, region, line)
+              return (prio, region, _lat_key(line), line)
 
           results.sort(key=sort_key)
 
