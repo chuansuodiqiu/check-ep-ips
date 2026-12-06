@@ -1,13 +1,13 @@
-# Usque 端点检测 - WARP（本地手动版）
-# 数据源: 仓库根目录 warp-ips-loc.txt（手动维护，每行 ip:port；跑完后清空并提交（无论有无有效结果））
-# 外部源(可选): EXTERNAL_URL_WARP（secret）拉取的文本，每行 ip:port@备注 | MM-DD HH:MM；只取北京时间 24 小时内的条目，与 warp-ips-loc.txt 去重合并
-# Secret: WARP_CONFIG_JSON = 完整 config.json 文本
-# 手动运行 workflow_dispatch；有效结果写入 ep-warp.txt 并提交到仓库根目录
-# 检测成功后清空 warp-ips-loc.txt 并一起提交（已跑完的数据不再留着，下次手动加新的再跑）
-# 有效=0 或 全部「未知」则不提交（不改动 ep-warp.txt，也不清空 warp-ips-loc.txt）
+# 阿斯克 端点检测 - wp（本地手动版）
+# 数据源: 仓库根目录 wp-ips-loc.txt（手动维护，每行 ip:port；跑完后清空并提交（无论有无有效结果））
+# 外部源(可选): EXTERNAL_URL_wp（secret）拉取的文本，每行 ip:port@备注 | MM-DD HH:MM；只取北京时间 24 小时内的条目，与 wp-ips-loc.txt 去重合并
+# Secret: wp_CONFIG_JSON = 完整 config.json 文本
+# 手动运行 workflow_dispatch；有效结果写入 ep-wp.txt 并提交到仓库根目录
+# 检测成功后清空 wp-ips-loc.txt 并一起提交（已跑完的数据不再留着，下次手动加新的再跑）
+# 有效=0 或 全部「未知」则不提交（不改动 ep-wp.txt，也不清空 wp-ips-loc.txt）
 # 不访问任何远端数据源，不需要 WORKER_URL / WORKERS_API_TOKEN
 #   最终按国家分组，每国只留前 15 个（按合并顺序）；国家顺序仍按 PRIORITY 数组。
-# 排除：EXCLUDED_CIDRS 里的网段（官方 MASQUE 端点 + 内网/保留地址）和 EXCLUDED_CC 里的国家（如 CN）直接剔除。
+# 排除：EXCLUDED_CIDRS 里的网段（官方 马斯克 端点 + 内网/保留地址）和 EXCLUDED_CC 里的国家（如 CN）直接剔除。
 # 日志里的 IP 只显示前两段和最后一段，第三段打码，如 83.229.*.16。
 
 name: check-warp-ep-ips-手动本地
@@ -22,19 +22,19 @@ permissions:
   contents: write
 
 env:
-  CONNECT_TIMEOUT: "6"  # usque 连端点后，等待 MASQUE 建连成功的最长秒数，超时判失败
+  CONNECT_TIMEOUT: "6"  # 阿斯克 连端点后，等待 马斯克 建连成功的最长秒数，超时判失败
   API_TIMEOUT: "6"  # 每个地理位置接口（查国家）的单次查询超时秒数
   API_RETRY: "3"  # 地理位置接口结果不一致时，最多重试次数
-  LOCAL_PORT_START: "4000"  # 本地 SOCKS 端口起始号，每个端点依次占一个端口；WARP 从 4000、ZT 从 5000 起，两个流程同时跑不冲突
+  LOCAL_PORT_START: "4000"  # 本地 SOCKS 端口起始号，每个端点依次占一个端口；wp 从 4000、ZT 从 5000 起，两个流程同时跑不冲突
   INPUT_FILE: "warp-ips-loc.txt"  # 输入文件（仓库根目录，手动维护，每行 ip:port；跑完后清空并提交（无论有无有效结果））
   EXTERNAL_URL_WARP: ${{ secrets.EXTERNAL_URL_WARP }}  # 外部源地址（Secret，不公开）：拉取的文本每行 ip:port@备注 | MM-DD HH:MM，只取北京时间 24 小时内的条目
   OUTPUT_FILE: "ep-warp.txt"  # 输出文件（仓库根目录，有效结果写这里并提交）
-  USQUE_REPO: "Diniboy1123/usque"  # 下载 usque 工具的 GitHub 仓库（固定用 v3.0.1 版）
+  USQUE_REPO: "Diniboy1123/usque"  # 下载 阿斯克 工具的 GitHub 仓库（固定用 v3.0.1 版）
   SECRET_NAME: "WARP_CONFIG_JSON"  # 存完整 config.json 的 Secret 名（在仓库 Settings → Secrets 里配）
 
   # --- 排除配置：命中以下两项的端点直接剔除，不测不收录 ---
   # EXCLUDED_CIDRS 里的网段（逗号分隔）：
-  #   官方 MASQUE 端点：162.159.197.0/24（ZeroTrust）、162.159.198.0/24（WARP）、162.159.199.0/24（WARP+）
+  #   官方 马斯克 端点：162.159.197.0/24（zt）、162.159.198.0/24（wp）、162.159.199.0/24（wp+）
   #   内网 / 保留地址：10.0.0.0/8、172.16.0.0/12、192.168.0.0/16（私有）、127.0.0.0/8（回环）、
   #     169.254.0.0/16（链路本地）、100.64.0.0/10（CGNAT）、0.0.0.0/8（本机）、
   #     192.0.2.0/24、198.51.100.0/24、203.0.113.0/24（文档用）、198.18.0.0/15（基准测试）、
@@ -60,7 +60,7 @@ jobs:
 
       - name: Fetch external source
         run: |
-          # 外部源（EXTERNAL_URL_WARP，secret）：拉取失败或未配置时不失败，写空文件继续跑 warp-ips-loc.txt。
+          # 外部源（EXTERNAL_URL_wp，secret）：拉取失败或未配置时不失败，写空文件继续跑 wp-ips-loc.txt。
           # URL 本身不打印到日志。
           : > external.txt
           if [ -z "$EXTERNAL_URL_WARP" ]; then
@@ -177,7 +177,7 @@ jobs:
           BLACKLIST = [p for p in (parse_blacklist(e) for e in BLACKLIST_IPS) if p]
 
           def is_blacklisted(ip, port):
-              # 先查 CIDR 排除列表（官方 MASQUE 端点 + 内网/保留地址）
+              # 先查 CIDR 排除列表（官方 马斯克 端点 + 内网/保留地址）
               try:
                   ip_obj = ipaddress.ip_address(ip)
                   if any(ip_obj in net for net in EXCLUDED_NETS):
@@ -410,8 +410,8 @@ jobs:
           primary_text = input_path.read_text(encoding="utf-8", errors="ignore")
           items = parse_ip_port_lines(primary_text)
           print(f"Loaded {len(items)} endpoints from {INPUT_FILE}")
-          # 外部源（EXTERNAL_URL_WARP 拉取的文本）：只取北京时间 24 小时内的条目，
-          # 与 warp-ips-loc.txt 去重（ip:端口完全相同视为重复，只保留一条）。
+          # 外部源（EXTERNAL_URL_wp 拉取的文本）：只取北京时间 24 小时内的条目，
+          # 与 wp-ips-loc.txt 去重（ip:端口完全相同视为重复，只保留一条）。
           external_path = pathlib.Path("external.txt")
           if external_path.is_file():
               external_text = external_path.read_text(encoding="utf-8", errors="ignore")

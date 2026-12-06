@@ -1,4 +1,4 @@
-# Usque 端点检测 - ZT（API 版）
+# 阿斯克 端点检测 - ZT（API 版）
 # 主数据源: API /api/txt/zt-ipv4（上次验证有效的列表）
 # 附加数据源(可选): API /api/txt/zt-ips（每日提取的候选列表），不存在或为空则忽略
 # Secret: ZT_CONFIG_JSON = 完整 config.json 文本
@@ -9,7 +9,7 @@
 # 安全规则：提交前先读回当前值做临时备份，提交后读回校验；读/写失败最多重试 3 次；
 # 校验不通过则回退到备份。API 地址和 token 只走环境变量，绝不打印到日志。
 # 日志里的 IP 只显示前两段和最后一段，第三段打码，如 83.229.*.16。
-# 探针环节：usque 连通后、地理位置查询前，用 Globalping 中国探针（CN，limit=1）测 IP:端口；
+# 探针环节：阿斯克 连通后、地理位置查询前，用 Globalping 中国探针（CN，limit=1）测 IP:端口；
 #   链式重试最多 3 次，城市按顺序轮换（北京→上海→回退全国），通了记 avg 延迟；
 #   按多数裁决：明确不通 >= 2 次则剔除；接口异常 >= 2 次则跳过本环节；422 也算接口异常。
 #   最终按国家分组、组内按延迟从低到高，每国只留最低前 15 个；国家顺序仍按 PRIORITY 数组。
@@ -28,16 +28,16 @@ permissions:
   contents: write
 
 env:
-  CONNECT_TIMEOUT: "6"  # usque 连端点后，等待 马斯克 建连成功的最长秒数，超时判失败
+  CONNECT_TIMEOUT: "6"  # 阿斯克 连端点后，等待 马斯克 建连成功的最长秒数，超时判失败
   API_TIMEOUT: "6"  # 每个地理位置接口（查国家）的单次查询超时秒数
   API_RETRY: "3"  # 地理位置接口结果不一致时，最多重试次数
-  LOCAL_PORT_START: "5000"  # 本地 SOCKS 端口起始号，每个端点依次占一个端口；WARP 从 4000、ZT 从 5000 起，两个流程同时跑不冲突
+  LOCAL_PORT_START: "5000"  # 本地 SOCKS 端口起始号，每个端点依次占一个端口；wp 从 4000、ZT 从 5000 起，两个流程同时跑不冲突
   PRIMARY_FILE: "zt-ipv4.txt"  # 测活后写出的有效端点列表文件名（会覆盖上传到 KV）
   EXTRA_FILE: "zt-ips.txt"  # 每日提取的候选端点列表文件名（附加数据源）
   LOCAL_EXTRA_FILE: "ep-zt.txt"  # 仓库里的本地附加源文件，检测成功后写空
   PRIMARY_KEY: "zt-ipv4"  # KV 里主列表的 key，有效端点存在这里
   EXTRA_KEY: "zt-ips"  # KV 里候选列表的 key
-  USQUE_REPO: "Diniboy1123/usque"  # 下载 usque 工具的 GitHub 仓库（固定用 v3.0.1 版）
+  USQUE_REPO: "Diniboy1123/usque"  # 下载 阿斯克 工具的 GitHub 仓库（固定用 v3.0.1 版）
   SECRET_NAME: "ZT_CONFIG_JSON"  # 存完整 config.json 的 Secret 名（在仓库 Settings → Secrets 里配）
   WORKER_URL: ${{ secrets.WORKER_URL }}  # 读写 KV 的接口地址（Secret）
   WORKERS_API_TOKEN: ${{ secrets.WORKERS_API_TOKEN }}  # 调用上面接口的 token（Secret），不要打印到日志
@@ -51,7 +51,7 @@ env:
 
   # --- 排除配置：命中以下两项的端点直接剔除，不测不收录 ---
   # EXCLUDED_CIDRS 里的网段（逗号分隔）：
-  #   官方 马斯克 端点：162.159.197.0/24（ZeroTrust）、162.159.198.0/24（WARP）、162.159.199.0/24（WARP+）
+  #   官方 马斯克 端点：162.159.197.0/24（zt）、162.159.198.0/24（wp）、162.159.199.0/24（wp+）
   #   内网 / 保留地址：10.0.0.0/8、172.16.0.0/12、192.168.0.0/16（私有）、127.0.0.0/8（回环）、
   #     169.254.0.0/16（链路本地）、100.64.0.0/10（CGNAT）、0.0.0.0/8（本机）、
   #     192.0.2.0/24、198.51.100.0/24、203.0.113.0/24（文档用）、198.18.0.0/15（基准测试）、
@@ -586,7 +586,7 @@ jobs:
                   print(f"Remote extra {EXTRA_FILE} is empty, ignore")
           else:
               print(f"Remote extra {EXTRA_FILE} not found, ignore")
-          # 本地附加源（仓库根目录的 ep-warp.txt / ep-zt.txt）
+          # 本地附加源（仓库根目录的 ep-wp.txt / ep-zt.txt）
           local_extra_path = pathlib.Path(LOCAL_EXTRA_FILE)
           if local_extra_path.is_file():
               local_extra_text = local_extra_path.read_text(encoding="utf-8", errors="ignore")
@@ -713,7 +713,7 @@ jobs:
                   local_port += 1
                   continue
 
-              # ========== 新增：Globalping 中国探针（usque 连通后、地理位置查询前） ==========
+              # ========== 新增：Globalping 中国探针（阿斯克 连通后、地理位置查询前） ==========
               probe_avg = None
               probe_status, probe_avg, probe_loss, probe_attempts = gp_probe_cn(ip, int(rport))
               _att = []
