@@ -595,13 +595,15 @@ jobs:
                       return mid, value, label, None
                   return None, None, None, "字段异常"
 
-          def gp_probe_info(probe, show_city=False):
-              # 从测量结果的 probe 对象拼探针信息：全国探针带实际城市，固定城市只打 ASN+网络名。
-              # 例：全国 "Wuhan AS4134 Chinanet Backbone"，固定城市 "AS45090 Tencent"；无信息返回 None。
+          def gp_probe_info(probe):
+              # 从测量结果的 probe 对象拼探针信息：实际城市 + ASN + 网络名。
+              # 例："Beijing AS45090 Tencent"、"Wuhan AS4134 Chinanet Backbone"；无信息返回 None。
+              # 固定城市也打实际城市：网络名是 ASN 注册公司名（如深圳腾讯），不代表探针位置，
+              # 打出实际城市可避免误会，也能验证探针确实落在目标城市。
               if not isinstance(probe, dict):
                   return None
               parts = []
-              if show_city and probe.get("city"):
+              if probe.get("city"):
                   parts.append(str(probe["city"]))
               if probe.get("asn"):
                   parts.append(f"AS{probe['asn']}")
@@ -609,7 +611,7 @@ jobs:
                   parts.append(str(probe["network"]))
               return " ".join(parts) if parts else None
 
-          def gp_poll(mid, token_value=None, label=None, show_city=False):
+          def gp_poll(mid, token_value=None, label=None):
               # 轮询一次测量直到 finished。用创建该测量时的 token 轮询，中途切换不影响。
               # 返回 (status, avg, loss, 异常标签, 探针信息)：status 为 ok/unreachable/abnormal；
               # abnormal = 接口级异常（轮询超时、返回字段异常等），无法确定通不通；
@@ -634,7 +636,7 @@ jobs:
                   if not isinstance(results, list) or not results:
                       return "abnormal", None, None, "字段异常", None
                   res = results[0] or {}
-                  info = gp_probe_info(res.get("probe"), show_city)
+                  info = gp_probe_info(res.get("probe"))
                   stats = (res.get("result") or {}).get("stats")
                   if not isinstance(stats, dict) or "rcv" not in stats:
                       return "abnormal", None, None, "字段异常", info
@@ -650,11 +652,21 @@ jobs:
           def gp_probe_once(ip, port, city=None):
               # 单次探针尝试。返回 (status, avg, loss, 异常标签, 探针信息)：
               # ok（通）/ unreachable（不通）/ abnormal（接口异常，标签为状态码或原因）；
-              # 探针信息为实际执行测量的探针城市/ASN/网络（全国探针带城市），无则 None。
+              # 探针信息为实际执行测量的探针城市/ASN/网络，无则 None。
+              # 固定城市 422（该城市此刻无可用探针）时回退全国 CN 重试一次，
+              # 日志探针信息前标回退+实际城市（如 回退Nanning AS4837 ...），不冒充原城市；回退仍失败才算接口异常。
+              # 429 已有 token 切换、网络错误/轮询超时与城市无关，都不回退。
               mid, token_value, label, err = gp_post(ip, port, city)
+              if not mid and err == "422" and city is not None:
+                  mid, token_value, label, err = gp_post(ip, port, None)
+                  if not mid:
+                      return "abnormal", None, None, err, None
+                  status, avg, loss, err, info = gp_poll(mid, token_value, label)
+                  info = f"回退{info}" if info else "回退CN"
+                  return status, avg, loss, err, info
               if not mid:
                   return "abnormal", None, None, err, None
-              return gp_poll(mid, token_value, label, show_city=city is None)
+              return gp_poll(mid, token_value, label)
 
           def gp_probe_cn(ip, port):
               # 配置化多城探测 + 通用多数裁决 + 无多数重试：
