@@ -29,8 +29,8 @@ permissions:
   contents: write
 
 env:
-  CONNECT_TIMEOUT: "6"  # 阿斯克 连端点后，等待 马斯克 建连成功的最长秒数，超时判失败
-  API_TIMEOUT: "6"  # 每个地理位置接口（查国家）的单次查询超时秒数
+  CONNECT_TIMEOUT: "3"  # 阿斯克 连端点后，等待 马斯克 建连成功的最长秒数，超时判失败
+  API_TIMEOUT: "3"  # 每个地理位置接口（查国家）的单次查询超时秒数
   API_RETRY: "3"  # 地理位置接口结果不一致时，最多重试次数
   LOCAL_PORT_START: "4000"  # 本地 SOCKS 端口起始号，每个端点依次占一个端口；wp 从 4000、ZT 从 5000 起，两个流程同时跑不冲突
   PRIMARY_FILE: "warp-ipv4.txt"  # 测活后写出的有效端点列表文件名（会覆盖上传到 KV）
