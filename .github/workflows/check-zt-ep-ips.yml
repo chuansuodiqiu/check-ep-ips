@@ -500,14 +500,14 @@ jobs:
               #   不通 >= 2 → 剔除。
               #   无多数 → 按 PROBE_MAX_RETRIES 重试（再跑 3 次）；跑满仍无多数 → 剔除。
               #   例外：全部尝试都是接口异常（探针服务本身有问题，对端点零证据）→ 跳过不剔除。
-              # 平均值只对“通”的那几次取（有 loss/avg 数据的才进平均）；无有效数据则为 None。
+              # 平均值只对“通”的那几次取（有 loss/avg 数据的才进平均），保留 2 位小数；无有效数据则为 None。
               # 平均丢包率恰好等于阈值算通过（只 > 阈值剔除）；15 包时三城平均不可能正好等于 10%，
               # 最近的是 8.9%（过）和 11.1%（不过），判断没有刀口。
               # 422（城市无可用探针）算接口异常。
               # 返回 (status, avg, loss, attempts, retried)：status 为 ok/unreachable/abnormal；
               # avg/loss 为裁决那轮的平均延迟/平均丢包率（阈值剔除时两者都返回，供日志显示原因；
               # 多数不通 / 跑满无多数剔除时两者为 None）；attempts 为全部尝试列表，
-              # 每项为 (批次标签如 "1BJ"/"4SH"，结果词 "通"/"不通"/"接口异常"，丢包率)；
+              # 每项为 (批次标签如 "1BJ"/"4SH"，结果词 "通"/"不通"/"接口异常"，延迟，丢包率)；
               # retried 表示是否跑了重试轮。
               # 日志按每次打印，如：1BJ通 2SH不通 3CN接口异常 无多数重试 4BJ通 5SH通 6CN不通 有效。
               cities = ["Beijing", "Shanghai", None]
@@ -518,11 +518,11 @@ jobs:
 
               def _round_avg(ok_items):
                   # ok_items: [(avg, loss), ...]，只含通的尝试；返回 (平均丢包率, 平均延迟)，
-                  # 无有效数据对应项为 None。
+                  # 平均值保留 2 位小数；无有效数据对应项为 None。
                   losses = [l for _, l in ok_items if l is not None]
                   avgs = [a for a, _ in ok_items if a is not None]
-                  avg_loss = sum(losses) / len(losses) if losses else None
-                  avg_lat = sum(avgs) / len(avgs) if avgs else None
+                  avg_loss = round(sum(losses) / len(losses), 2) if losses else None
+                  avg_lat = round(sum(avgs) / len(avgs), 2) if avgs else None
                   return avg_loss, avg_lat
 
               def _one_round(start_num):
@@ -538,14 +538,14 @@ jobs:
                       tag = f"{num}{city_code[city]}"
                       status, avg, loss = gp_probe_once(ip, port, city)
                       if status == "ok":
-                          round_attempts.append((tag, "通", loss))
+                          round_attempts.append((tag, "通", avg, loss))
                           n_ok += 1
                           ok_items.append((avg, loss))
                       elif status == "unreachable":
-                          round_attempts.append((tag, "不通", None))
+                          round_attempts.append((tag, "不通", None, None))
                           n_unreach += 1
                       else:  # abnormal（含 422）
-                          round_attempts.append((tag, "接口异常", None))
+                          round_attempts.append((tag, "接口异常", None, None))
                           n_abn += 1
                       if i < 2:
                           time.sleep(PROBE_SLEEP)
@@ -776,20 +776,28 @@ jobs:
               probe_avg = None
               probe_status, probe_avg, probe_loss, probe_attempts, probe_retried = gp_probe_cn(ip, int(rport))
               _att = []
-              for _idx, (_tag, _word, _loss) in enumerate(probe_attempts):
+              for _idx, (_tag, _word, _avg, _loss) in enumerate(probe_attempts):
                   if probe_retried and _idx > 0 and _idx % 3 == 0:
                       _att.append("无多数，重试")
-                  if _word == "通" and _loss is not None:
-                      _att.append(f"{_tag}通(loss={_loss}%)")
+                  if _word == "通":
+                      # 每个探针的延迟和丢包率都打出来，保留 2 位小数
+                      if _avg is not None and _loss is not None:
+                          _att.append(f"{_tag}通(avg={_avg:.2f}ms, loss={_loss:.2f}%)")
+                      elif _avg is not None:
+                          _att.append(f"{_tag}通(avg={_avg:.2f}ms)")
+                      elif _loss is not None:
+                          _att.append(f"{_tag}通(loss={_loss:.2f}%)")
+                      else:
+                          _att.append(f"{_tag}通")
                   else:
                       _att.append(f"{_tag}{_word}")
               _att_txt = " ".join(_att)
               if probe_status == "unreachable":
                   _drop_parts = []
                   if probe_avg is not None:
-                      _drop_parts.append(f"平均延迟={probe_avg}ms")
+                      _drop_parts.append(f"平均延迟={probe_avg:.2f}ms")
                   if probe_loss is not None:
-                      _drop_parts.append(f"平均loss={probe_loss}%")
+                      _drop_parts.append(f"平均loss={probe_loss:.2f}%")
                   _drop_txt = (" " + " ".join(_drop_parts)) if _drop_parts else ""
                   print(f"    [FAIL] probe CN: {_att_txt}{_drop_txt} 剔除")
                   if curl_proc.poll() is None:
@@ -802,8 +810,8 @@ jobs:
                   local_port += 1
                   continue
               if probe_status == "ok":
-                  _loss_txt = f"，平均loss={probe_loss}%" if probe_loss is not None else ""
-                  _avg_txt = f"avg={probe_avg}ms" if probe_avg is not None else "avg=?"
+                  _loss_txt = f"，平均loss={probe_loss:.2f}%" if probe_loss is not None else ""
+                  _avg_txt = f"avg={probe_avg:.2f}ms" if probe_avg is not None else "avg=?"
                   print(f"    [..] probe CN: {_att_txt} 有效，{_avg_txt}{_loss_txt}")
               else:
                   print(f"    [..] probe CN: {_att_txt} 跳过")
