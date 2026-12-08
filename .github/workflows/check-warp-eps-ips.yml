@@ -595,10 +595,25 @@ jobs:
                       return mid, value, label, None
                   return None, None, None, "字段异常"
 
-          def gp_poll(mid, token_value=None, label=None):
+          def gp_probe_info(probe, show_city=False):
+              # 从测量结果的 probe 对象拼探针信息：全国探针带实际城市，固定城市只打 ASN+网络名。
+              # 例：全国 "Wuhan AS4134 Chinanet Backbone"，固定城市 "AS45090 Tencent"；无信息返回 None。
+              if not isinstance(probe, dict):
+                  return None
+              parts = []
+              if show_city and probe.get("city"):
+                  parts.append(str(probe["city"]))
+              if probe.get("asn"):
+                  parts.append(f"AS{probe['asn']}")
+              if probe.get("network"):
+                  parts.append(str(probe["network"]))
+              return " ".join(parts) if parts else None
+
+          def gp_poll(mid, token_value=None, label=None, show_city=False):
               # 轮询一次测量直到 finished。用创建该测量时的 token 轮询，中途切换不影响。
-              # 返回 (status, avg, loss, 异常标签)：status 为 ok/unreachable/abnormal；
-              # abnormal = 接口级异常（轮询超时、返回字段异常等），无法确定通不通。
+              # 返回 (status, avg, loss, 异常标签, 探针信息)：status 为 ok/unreachable/abnormal；
+              # abnormal = 接口级异常（轮询超时、返回字段异常等），无法确定通不通；
+              # 探针信息为实际执行测量的探针城市/ASN/网络（见 gp_probe_info），无则 None。
               # ok = 收到包（rcv>0），loss/avg 原样返回；单次丢包率不再单独判通/不通，
               # 丢包率只在汇总时算平均值过滤（见 gp_probe_cn）。
               deadline = time.time() + PROBE_POLL_TIMEOUT
@@ -612,32 +627,34 @@ jobs:
                   except Exception:
                       continue
                   if not isinstance(data, dict):
-                      return "abnormal", None, None, "字段异常"
+                      return "abnormal", None, None, "字段异常", None
                   if data.get("status") != "finished":
                       continue
                   results = data.get("results")
                   if not isinstance(results, list) or not results:
-                      return "abnormal", None, None, "字段异常"
+                      return "abnormal", None, None, "字段异常", None
                   res = results[0] or {}
+                  info = gp_probe_info(res.get("probe"), show_city)
                   stats = (res.get("result") or {}).get("stats")
                   if not isinstance(stats, dict) or "rcv" not in stats:
-                      return "abnormal", None, None, "字段异常"
+                      return "abnormal", None, None, "字段异常", info
                   if stats.get("rcv", 0) and stats.get("rcv", 0) > 0:
                       avg = stats.get("avg")
                       avg = float(avg) if isinstance(avg, (int, float)) else None
                       loss = stats.get("loss")
                       loss = float(loss) if isinstance(loss, (int, float)) else None
-                      return "ok", avg, loss, None
-                  return "unreachable", None, None, None
-              return "abnormal", None, None, "轮询超时"
+                      return "ok", avg, loss, None, info
+                  return "unreachable", None, None, None, info
+              return "abnormal", None, None, "轮询超时", None
 
           def gp_probe_once(ip, port, city=None):
-              # 单次探针尝试。返回 (status, avg, loss, 异常标签)：
-              # ok（通）/ unreachable（不通）/ abnormal（接口异常，标签为状态码或原因）。
+              # 单次探针尝试。返回 (status, avg, loss, 异常标签, 探针信息)：
+              # ok（通）/ unreachable（不通）/ abnormal（接口异常，标签为状态码或原因）；
+              # 探针信息为实际执行测量的探针城市/ASN/网络（全国探针带城市），无则 None。
               mid, token_value, label, err = gp_post(ip, port, city)
               if not mid:
-                  return "abnormal", None, None, err
-              return gp_poll(mid, token_value, label)
+                  return "abnormal", None, None, err, None
+              return gp_poll(mid, token_value, label, show_city=city is None)
 
           def gp_probe_cn(ip, port):
               # 配置化多城探测 + 通用多数裁决 + 无多数重试：
@@ -678,17 +695,17 @@ jobs:
                   n_ok = n_unreach = n_abn = 0
                   ok_items = []
                   round_attempts = []
-                  for i, ((code, city), (status, avg, loss, err)) in enumerate(zip(cities, results)):
+                  for i, ((code, city), (status, avg, loss, err, info)) in enumerate(zip(cities, results)):
                       tag = f"{start_num + i}{code}"
                       if status == "ok":
-                          round_attempts.append((tag, "通", avg, loss))
+                          round_attempts.append((tag, "通", avg, loss, info))
                           n_ok += 1
                           ok_items.append((avg, loss))
                       elif status == "unreachable":
-                          round_attempts.append((tag, "不通", None, None))
+                          round_attempts.append((tag, "不通", None, None, info))
                           n_unreach += 1
                       else:  # abnormal（含 422）
-                          round_attempts.append((tag, f"接口异常（{err}）" if err else "接口异常", None, None))
+                          round_attempts.append((tag, f"接口异常（{err}）" if err else "接口异常", None, None, info))
                           n_abn += 1
                   return n_ok, n_unreach, n_abn, ok_items, round_attempts
 
@@ -920,21 +937,22 @@ jobs:
               probe_status, probe_avg, probe_loss, probe_attempts, probe_retried = gp_probe_cn(ip, int(rport))
               print("    [..] probe CN:")
               _n_cities = len(PROBE_CITIES)
-              for _idx, (_tag, _word, _avg, _loss) in enumerate(probe_attempts):
+              for _idx, (_tag, _word, _avg, _loss, _info) in enumerate(probe_attempts):
+                  _suffix = f" {_info}" if _info else ""
                   if _idx > 0 and _idx % _n_cities == 0:
                       print("        无多数，重试")
                   if _word == "通":
                       # 每个探针的延迟和丢包率都打出来，保留 2 位小数
                       if _avg is not None and _loss is not None:
-                          print(f"        {_tag}通({_avg:.2f}ms, {_loss:.2f}%)")
+                          print(f"        {_tag}通({_avg:.2f}ms, {_loss:.2f}%){_suffix}")
                       elif _avg is not None:
-                          print(f"        {_tag}通({_avg:.2f}ms)")
+                          print(f"        {_tag}通({_avg:.2f}ms){_suffix}")
                       elif _loss is not None:
-                          print(f"        {_tag}通({_loss:.2f}%)")
+                          print(f"        {_tag}通({_loss:.2f}%){_suffix}")
                       else:
-                          print(f"        {_tag}通")
+                          print(f"        {_tag}通{_suffix}")
                   else:
-                      print(f"        {_tag}{_word}")
+                      print(f"        {_tag}{_word}{_suffix}")
               _sum_parts = []
               if probe_avg is not None:
                   _sum_parts.append(f"平均avg={probe_avg:.2f}ms")
