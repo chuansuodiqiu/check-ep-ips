@@ -10,9 +10,10 @@
 # 校验不通过则回退到备份。API 地址和 token 只走环境变量，绝不打印到日志。
 # 日志里的 IP 只显示前两段和最后一段，第三段打码，如 83.229.*.16。
 # 探针环节：阿斯克 连通后、地理位置查询前，用 Globalping 中国探针（CN，limit=1）测 IP:端口；
-#   链式重试最多 3 次，城市按顺序轮换（北京→上海→回退全国），通了记 avg 延迟；
-#   按多数裁决：明确不通 >= 2 次则剔除；接口异常 >= 2 次则跳过本环节；422 也算接口异常。
-#   最终按国家分组、组内按延迟从低到高，每国只留最低前 15 个；国家顺序仍按 PRIORITY 数组。
+#   每轮固定 3 次（北京→上海→回退全国），全部跑完；通 >= 2 记平均延迟、平均丢包率，
+#   平均丢包率 > PROBE_LOSS_MAX 或平均延迟 > PROBE_LAT_MAX 则剔除；不通 >= 2 剔除；
+#   无多数按 PROBE_MAX_RETRIES 重试，跑满仍无多数剔除；全部尝试接口异常则跳过本环节；422 也算接口异常。
+#   最终按国家分组、组内按平均延迟从低到高，每国只留最低前 TOP_PER_COUNTRY 个；国家顺序仍按 PRIORITY 数组。
 # Secret: GLOBALPING_TOKEN = Globalping API token（可选，未设置则匿名调用，250 次/小时；有 token 500 次/小时）
 # 额度可见性：日志只打印是否走 token 和本小时剩余额度（X-RateLimit-Remaining），绝不打印 token 本身。
 
@@ -46,8 +47,14 @@ env:
   PROBE_PACKETS: "15"        # 每次探针发几个包（1-16）；包越多，丢包率粒度越细（15 个包时一档约 6.7%）
   PROBE_POLL_TIMEOUT: "30"   # 轮询一次测量结果最多等多少秒，超时算接口异常
   PROBE_POLL_INTERVAL: "3"   # 轮询间隔，每隔几秒查一次测量结果
-  PROBE_SLEEP: "1"           # 链式重试时，两次尝试之间停几秒（北京→上海→全国）
-  PROBE_LOSS_MAX: "20"       # 丢包率上限（%）；单次探针 loss 超过这个值不算通，按失败计，失败满 2 次剔除
+  PROBE_SLEEP: "1"           # 每轮内两次尝试之间停几秒（北京→上海→全国），重试轮之间也停这个时间
+  PROBE_LOSS_MAX: "10"       # 平均丢包率上限（%）；三城通的尝试的平均 loss 超过这个值剔除；恰好等于算通过
+  PROBE_LAT_MAX: "300"       # 平均延迟上限（毫秒）；三城通的尝试的平均延迟超过这个值剔除；恰好等于算通过；设为 0 不启用延迟过滤
+  PROBE_MAX_RETRIES: "1"     # 无多数时最多重试几轮；0=不重试，1=重试一轮（每轮固定 3 次：北京、上海、全国）
+
+  # --- 排序/输出配置：改这里就能调最终列表的取数，不用动下面的代码 ---
+  TOP_PER_COUNTRY: "15"      # 每个国家按平均延迟取前几个（延迟为 None 的排最后）；改大留更多，改小更严格
+  MAX_PORTS_PER_IP: "5"      # 同一 IP 最多保留几个端口（新端口优先）；改大留更多端口，改小更严格
 
   # --- 排除配置：命中以下两项的端点直接剔除，不测不收录 ---
   # EXCLUDED_CIDRS 里的网段（逗号分隔）：
@@ -328,17 +335,25 @@ jobs:
                   return ""
 
           # ========== 新增：Globalping 中国探针 ==========
-          # 只用 CN 探针，每次请求 limit=1；链式重试最多 3 次，城市按顺序轮换：
-          # 第 1 次北京、第 2 次上海、第 3 次回退全国（不指定城市）；
-          # 任一次通即有效；跑满 3 次后按多数裁决：明确不通 >= 2 次剔除，
-          # 接口异常 >= 2 次跳过本环节；422（城市无可用探针）也算接口异常。
-          # 丢包率 > PROBE_LOSS_MAX 的那次不算通，按失败计（与“不通”合并计失败次数，
-          # 失败 >= 2 次剔除）；每次探针的 loss 值都打印在日志里。
+          # 只用 CN 探针，每次请求 limit=1；每轮固定 3 次，城市按顺序轮换：
+          # 第 1 次北京、第 2 次上海、第 3 次回退全国（不指定城市），全部跑完，不首通即停。
+          # 单次只分 通（收到包）/ 不通（rcv=0）/ 接口异常（422、超时、字段异常）；
+          # 单次丢包率不再单独判通/不通，丢包率只在汇总时算平均值过滤。
+          # 汇总裁决（每轮）：通 >= 2 → 算平均丢包率、平均延迟，平均丢包率 > PROBE_LOSS_MAX 剔除，
+          # 平均延迟 > PROBE_LAT_MAX（>0 才启用）剔除；否则有效；不通 >= 2 → 剔除；
+          # 无多数 → 按 PROBE_MAX_RETRIES 重试一轮（再跑 3 次），跑满仍无多数 → 剔除。
+          # 例外：全部尝试都是接口异常（探针服务本身有问题，对端点零证据）→ 跳过不剔除。
+          # 平均值只对“通”的那几次取；平均丢包率恰好等于阈值算通过（只 > 阈值剔除）。
+          # 15 包时三城平均不可能正好等于 10%，最近的是 8.9%（过）和 11.1%（不过），判断没有刀口。
           # token 走环境变量 GLOBALPING_TOKEN（secret），未设置则匿名调用。
           GP_API = "https://api.globalping.io/v1/measurements"
           GP_TOKEN = os.environ.get("GLOBALPING_TOKEN", "").strip()
           PROBE_PACKETS = int(os.environ.get("PROBE_PACKETS", "15"))
-          PROBE_LOSS_MAX = float(os.environ.get("PROBE_LOSS_MAX", "20"))
+          PROBE_LOSS_MAX = float(os.environ.get("PROBE_LOSS_MAX", "10"))
+          PROBE_LAT_MAX = float(os.environ.get("PROBE_LAT_MAX", "300"))
+          PROBE_MAX_RETRIES = int(os.environ.get("PROBE_MAX_RETRIES", "1"))
+          TOP_PER_COUNTRY = int(os.environ.get("TOP_PER_COUNTRY", "15"))
+          MAX_PORTS_PER_IP = int(os.environ.get("MAX_PORTS_PER_IP", "5"))
 
           # 排除配置（头部 env：EXCLUDED_CIDRS / EXCLUDED_CC）
           def parse_excluded_cidrs(raw):
@@ -432,10 +447,10 @@ jobs:
 
           def gp_poll(mid):
               # 轮询一次测量直到 finished。
-              # 返回 ('ok', avg, loss) / ('lossy', avg, loss) /
-              #      ('unreachable', None, None) / ('abnormal', None, None)。
+              # 返回 ('ok', avg, loss) / ('unreachable', None, None) / ('abnormal', None, None)。
               # abnormal = 接口级异常（轮询超时、返回字段异常等），无法确定通不通。
-              # lossy = 通了但丢包率 > PROBE_LOSS_MAX，不算通，按失败计；loss 是百分比。
+              # ok = 收到包（rcv>0），loss/avg 原样返回；单次丢包率不再单独判通/不通，
+              # 丢包率只在汇总时算平均值过滤（见 gp_probe_cn）。
               deadline = time.time() + PROBE_POLL_TIMEOUT
               while time.time() < deadline:
                   time.sleep(PROBE_POLL_INTERVAL)
@@ -462,14 +477,12 @@ jobs:
                       avg = float(avg) if isinstance(avg, (int, float)) else None
                       loss = stats.get("loss")
                       loss = float(loss) if isinstance(loss, (int, float)) else None
-                      if loss is not None and loss > PROBE_LOSS_MAX:
-                          return "lossy", avg, loss
                       return "ok", avg, loss
                   return "unreachable", None, None
               return "abnormal", None, None
 
           def gp_probe_once(ip, port, city=None):
-              # 单次探针尝试。返回 ('ok'/'lossy', avg, loss) /
+              # 单次探针尝试。返回 ('ok', avg, loss) /
               # ('unreachable', None, None) / ('abnormal', None, None)。
               mid = gp_post(ip, port, city)
               if not mid:
@@ -477,45 +490,91 @@ jobs:
               return gp_poll(mid)
 
           def gp_probe_cn(ip, port):
-              # 中国探针链式重试，最多 3 次，城市按顺序轮换：
-              # 第 1 次北京、第 2 次上海、第 3 次回退全国（不指定城市）。
-              # 任一次通 → 有效，立即停；否则跑满 3 次，按多数裁决：
-              #   失败（明确不通 + 丢包率 > PROBE_LOSS_MAX）>= 2 次 → 判 unreachable（剔除）；
-              #   接口异常 >= 2 次 → 判 abnormal（跳过本环节，不剔除）。
-              # 注意：不通/异常到 2 次也不提前停，必须跑满 3 次再裁决，
-              # 这样日志里的次数就是实打实的 3 次结果。3 次是奇数，2 次即过半，
-              # 不可能出现 2:2 打平，裁决一定是唯一的，逻辑闭环。
+              # 三城固定探测 + 多数裁决 + 无多数重试（2026-12-08 新逻辑，取代链式）：
+              # 每轮固定跑 3 次：北京、上海、全国回退（不指定城市），全部跑完，不首通即停。
+              # 单次只分 通（收到包）/ 不通（rcv=0）/ 接口异常（422、超时、字段异常）；
+              # 单次丢包率不再单独判通/不通，丢包率只在汇总时算平均值过滤。
+              # 汇总裁决（每轮）：
+              #   通 >= 2 → 算平均丢包率、平均延迟；平均丢包率 > PROBE_LOSS_MAX 剔除，
+              #   平均延迟 > PROBE_LAT_MAX（>0 才启用）剔除；否则有效。
+              #   不通 >= 2 → 剔除。
+              #   无多数 → 按 PROBE_MAX_RETRIES 重试（再跑 3 次）；跑满仍无多数 → 剔除。
+              #   例外：全部尝试都是接口异常（探针服务本身有问题，对端点零证据）→ 跳过不剔除。
+              # 平均值只对“通”的那几次取（有 loss/avg 数据的才进平均）；无有效数据则为 None。
+              # 平均丢包率恰好等于阈值算通过（只 > 阈值剔除）；15 包时三城平均不可能正好等于 10%，
+              # 最近的是 8.9%（过）和 11.1%（不过），判断没有刀口。
               # 422（城市无可用探针）算接口异常。
-              # loss 是裁决那次探针的丢包率（通的那次 / 最后一次高丢包的那次，
-              # 无高丢包则为 None）。
-              # 返回 (status, avg, loss, attempts)：attempts 是按顺序的每次结果列表，
-              # 每项为 (批次标签如 "1BJ"/"2SH"/"3CN", 结果词 "通"/"不通"/"接口异常"/"丢包", 丢包率)。
-              # 日志按每次打印：1BJ接口异常 2SH接口异常 3CN不通 跳过。
+              # 返回 (status, avg, loss, attempts, retried)：status 为 ok/unreachable/abnormal；
+              # avg/loss 为裁决那轮的平均延迟/平均丢包率（阈值剔除时两者都返回，供日志显示原因；
+              # 多数不通 / 跑满无多数剔除时两者为 None）；attempts 为全部尝试列表，
+              # 每项为 (批次标签如 "1BJ"/"4SH"，结果词 "通"/"不通"/"接口异常"，丢包率)；
+              # retried 表示是否跑了重试轮。
+              # 日志按每次打印，如：1BJ通 2SH不通 3CN接口异常 无多数重试 4BJ通 5SH通 6CN不通 有效。
               cities = ["Beijing", "Shanghai", None]
               city_code = {"Beijing": "BJ", "Shanghai": "SH", None: "CN"}  # 日志标签：第几次 + 城市双字母代码
               attempts = []
-              fail = 0  # 明确不通 + 高丢包的次数
-              last_loss = None
-              for attempt, city in enumerate(cities, 1):
-                  tag = f"{attempt}{city_code[city]}"
-                  status, avg, loss = gp_probe_once(ip, port, city)
-                  if status == "ok":
-                      attempts.append((tag, "通", loss))
-                      return "ok", avg, loss, attempts
-                  if status == "lossy":
-                      attempts.append((tag, "丢包", loss))
-                      fail += 1
-                      last_loss = loss
-                  elif status == "unreachable":
-                      attempts.append((tag, "不通", None))
-                      fail += 1
-                  else:  # abnormal（含 422）
-                      attempts.append((tag, "接口异常", None))
-                  if attempt < 3:
+              total_abnormal = 0
+              rounds_run = 0
+
+              def _round_avg(ok_items):
+                  # ok_items: [(avg, loss), ...]，只含通的尝试；返回 (平均丢包率, 平均延迟)，
+                  # 无有效数据对应项为 None。
+                  losses = [l for _, l in ok_items if l is not None]
+                  avgs = [a for a, _ in ok_items if a is not None]
+                  avg_loss = sum(losses) / len(losses) if losses else None
+                  avg_lat = sum(avgs) / len(avgs) if avgs else None
+                  return avg_loss, avg_lat
+
+              def _one_round(start_num):
+                  # 跑一轮（3 次）。返回 (n_ok, n_unreach, n_abn, ok_items, round_attempts)；
+                  # ok_items 为 [(avg, loss), ...]；round_attempts 为 [(tag, word, loss), ...]。
+                  n_ok = 0
+                  n_unreach = 0
+                  n_abn = 0
+                  ok_items = []
+                  round_attempts = []
+                  for i, city in enumerate(cities):
+                      num = start_num + i
+                      tag = f"{num}{city_code[city]}"
+                      status, avg, loss = gp_probe_once(ip, port, city)
+                      if status == "ok":
+                          round_attempts.append((tag, "通", loss))
+                          n_ok += 1
+                          ok_items.append((avg, loss))
+                      elif status == "unreachable":
+                          round_attempts.append((tag, "不通", None))
+                          n_unreach += 1
+                      else:  # abnormal（含 422）
+                          round_attempts.append((tag, "接口异常", None))
+                          n_abn += 1
+                      if i < 2:
+                          time.sleep(PROBE_SLEEP)
+                  return n_ok, n_unreach, n_abn, ok_items, round_attempts
+
+              for round_idx in range(1 + PROBE_MAX_RETRIES):
+                  rounds_run += 1
+                  start_num = round_idx * 3 + 1
+                  n_ok, n_unreach, n_abn, ok_items, round_attempts = _one_round(start_num)
+                  attempts.extend(round_attempts)
+                  total_abnormal += n_abn
+                  if n_ok >= 2:
+                      avg_loss, avg_lat = _round_avg(ok_items)
+                      if avg_loss is not None and avg_loss > PROBE_LOSS_MAX:
+                          return "unreachable", avg_lat, avg_loss, attempts, rounds_run > 1
+                      if avg_lat is not None and PROBE_LAT_MAX > 0 and avg_lat > PROBE_LAT_MAX:
+                          return "unreachable", avg_lat, avg_loss, attempts, rounds_run > 1
+                      return "ok", avg_lat, avg_loss, attempts, rounds_run > 1
+                  if n_unreach >= 2:
+                      return "unreachable", None, None, attempts, rounds_run > 1
+                  # 无多数：还有重试机会则继续，否则跳出循环
+                  if round_idx < PROBE_MAX_RETRIES:
                       time.sleep(PROBE_SLEEP)
-              if fail >= 2:
-                  return "unreachable", None, last_loss, attempts
-              return "abnormal", None, last_loss, attempts
+                      continue
+                  break
+              # 跑满所有轮仍无多数：全部尝试都是接口异常 → 跳过；否则剔除
+              if total_abnormal == len(attempts) and len(attempts) > 0:
+                  return "abnormal", None, None, attempts, rounds_run > 1
+              return "unreachable", None, None, attempts, rounds_run > 1
 
           def decide_cc(values):
               # values: 按接口顺序的 country_code（失败为 None）
@@ -715,16 +774,24 @@ jobs:
 
               # ========== 新增：Globalping 中国探针（阿斯克 连通后、地理位置查询前） ==========
               probe_avg = None
-              probe_status, probe_avg, probe_loss, probe_attempts = gp_probe_cn(ip, int(rport))
+              probe_status, probe_avg, probe_loss, probe_attempts, probe_retried = gp_probe_cn(ip, int(rport))
               _att = []
-              for _tag, _word, _loss in probe_attempts:
-                  if _word == "丢包" and _loss is not None:
-                      _att.append(f"{_tag}丢包（loss={_loss}%）")
+              for _idx, (_tag, _word, _loss) in enumerate(probe_attempts):
+                  if probe_retried and _idx > 0 and _idx % 3 == 0:
+                      _att.append("无多数，重试")
+                  if _word == "通" and _loss is not None:
+                      _att.append(f"{_tag}通(loss={_loss}%)")
                   else:
                       _att.append(f"{_tag}{_word}")
               _att_txt = " ".join(_att)
               if probe_status == "unreachable":
-                  print(f"    [FAIL] probe CN: {_att_txt} 剔除")
+                  _drop_parts = []
+                  if probe_avg is not None:
+                      _drop_parts.append(f"平均延迟={probe_avg}ms")
+                  if probe_loss is not None:
+                      _drop_parts.append(f"平均loss={probe_loss}%")
+                  _drop_txt = (" " + " ".join(_drop_parts)) if _drop_parts else ""
+                  print(f"    [FAIL] probe CN: {_att_txt}{_drop_txt} 剔除")
                   if curl_proc.poll() is None:
                       curl_proc.kill()
                   try:
@@ -735,8 +802,9 @@ jobs:
                   local_port += 1
                   continue
               if probe_status == "ok":
-                  _loss_txt = f"，loss={probe_loss}%" if probe_loss is not None else ""
-                  print(f"    [..] probe CN: {_att_txt} 有效，avg={probe_avg}ms{_loss_txt}")
+                  _loss_txt = f"，平均loss={probe_loss}%" if probe_loss is not None else ""
+                  _avg_txt = f"avg={probe_avg}ms" if probe_avg is not None else "avg=?"
+                  print(f"    [..] probe CN: {_att_txt} 有效，{_avg_txt}{_loss_txt}")
               else:
                   print(f"    [..] probe CN: {_att_txt} 跳过")
 
@@ -822,7 +890,7 @@ jobs:
               pathlib.Path("check_should_commit").write_text("0\n", encoding="utf-8")
               raise SystemExit(0)
 
-          # ========== 需求2：同一 IP 多端口处理（优先新端口，最多保留5个） ==========
+          # ========== 需求2：同一 IP 多端口处理（优先新端口，最多保留 MAX_PORTS_PER_IP 个） ==========
           # 解析旧文件中的 (ip, port) 作为“旧端口”
           old_items = parse_ip_port_lines(primary_text)
           old_set = set(old_items)
@@ -844,13 +912,13 @@ jobs:
           for ip, entries in ip_groups.items():
               # 新端口优先，然后按端口号排序保证稳定
               entries.sort(key=lambda x: (not x[2], int(x[0]) if x[0].isdigit() else 0))
-              # 最多保留 5 个
-              kept = entries[:5]
+              # 最多保留 MAX_PORTS_PER_IP 个
+              kept = entries[:MAX_PORTS_PER_IP]
               final_results.extend([e[1] for e in kept])
 
           results = final_results
 
-          # ========== 新增：按国家分组，组内按探针延迟从低到高，每国只留最低前 15 个 ==========
+          # ========== 新增：按国家分组，组内按探针延迟从低到高，每国只留最低前 TOP_PER_COUNTRY 个 ==========
           # 延迟为 None（探针接口异常跳过）排在组内最后；国家顺序仍由下面 PRIORITY 数组定。
           _by_region = {}
           for _line in results:
@@ -869,7 +937,7 @@ jobs:
           results = []
           for _region, _lines in _by_region.items():
               _lines.sort(key=_lat_key)
-              results.extend(_lines[:15])
+              results.extend(_lines[:TOP_PER_COUNTRY])
 
           # ========== 需求1：最终排序（相同地区挨在一起，优先顺序：日本 > 韩国 > 新加坡 > 香港） ==========
           PRIORITY = {
