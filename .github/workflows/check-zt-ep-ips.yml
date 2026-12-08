@@ -14,7 +14,7 @@
 #   平均丢包率 > PROBE_LOSS_MAX 或平均延迟 > PROBE_LAT_MAX 则剔除；不通 >= 2 剔除；
 #   无多数按 PROBE_MAX_RETRIES 重试，跑满仍无多数剔除；全部尝试接口异常则跳过本环节；422 也算接口异常。
 #   最终按国家分组、组内按平均延迟从低到高，每国只留最低前 TOP_PER_COUNTRY 个；国家顺序仍按 PRIORITY 数组。
-# Secret: GLOBALPING_TOKEN = Globalping API token（可选，未设置则匿名调用，250 次/小时；有 token 500 次/小时）
+# Secret: GLOBALPING_TOKEN / GLOBALPING_TOKEN_2（Globalping token，可只配一个；都配则额度耗尽或无效时自动切换）
 # 额度可见性：日志只打印是否走 token 和本小时剩余额度（X-RateLimit-Remaining），绝不打印 token 本身。
 
 name: check-zt-ep-ips
@@ -43,6 +43,7 @@ env:
   WORKER_URL: ${{ secrets.WORKER_URL }}  # 读写 KV 的接口地址（Secret）
   WORKERS_API_TOKEN: ${{ secrets.WORKERS_API_TOKEN }}  # 调用上面接口的 token（Secret），不要打印到日志
   GLOBALPING_TOKEN: ${{ secrets.GLOBALPING_TOKEN }}  # Globalping 探针的 token（Secret）；不配就匿名调用，每小时 250 次额度
+  GLOBALPING_TOKEN_2: ${{ secrets.GLOBALPING_TOKEN_2 }}  # Globalping 第二个 token（Secret）；token1 额度耗尽（429）或无效（401/403）时自动切换；不配则只用 token1
   # --- 中国探针（Globalping）配置：改这里就能调探针行为，不用动下面的代码 ---
   PROBE_CITIES: "BJ:Beijing,SH:Shanghai,GZ:Guangzhou,CD:Chengdu,CN"  # 探针城市（顺序即打印顺序，一轮内并发请求）：逗号分隔，每项 代码:城市名，城市名留空或只写代码=全国；多数门槛=城市数//2+1（5个→3，7个→4），增删自动适配
   PROBE_PACKETS: "15"        # 每次探针发几个包（1-16）；包越多，丢包率粒度越细（15 个包时一档约 6.7%）
@@ -346,12 +347,18 @@ jobs:
           # 不通 >= 多数 → 剔除；无多数 → 按 PROBE_MAX_RETRIES 重试，跑满仍无多数 → 剔除。
           # 例外：全部尝试都是接口异常（探针服务本身有问题，对端点零证据）→ 跳过不剔除。
           # 平均值只对“通”的那几次取，保留 2 位小数；恰好等于阈值算通过（只 > 阈值剔除）。
-          # token 走环境变量 GLOBALPING_TOKEN（secret），未设置则匿名调用。
+          # token 走环境变量 GLOBALPING_TOKEN / GLOBALPING_TOKEN_2（secret），可只配一个；额度耗尽（429）或无效（401/403）时自动切换下一个，都未设置则匿名调用。
           GP_API = "https://api.globalping.io/v1/measurements"
-          GP_TOKEN = os.environ.get("GLOBALPING_TOKEN", "").strip()
+          GP_LIMITS_API = "https://api.globalping.io/v1/limits"  # 额度预检接口（不耗测量额度）
+          # token 池：GLOBALPING_TOKEN（token1）+ GLOBALPING_TOKEN_2（token2），
+          # 任一未配置则只用另一个；都未配置则匿名。绝不打印 token 本身，只打 token1/token2 标签。
+          GP_TOKENS = [(label, value) for label, value in (
+              ("token1", os.environ.get("GLOBALPING_TOKEN", "").strip()),
+              ("token2", os.environ.get("GLOBALPING_TOKEN_2", "").strip()),
+          ) if value]
           PROBE_PACKETS = int(os.environ.get("PROBE_PACKETS", "15"))
           PROBE_LOSS_MAX = float(os.environ.get("PROBE_LOSS_MAX", "10"))
-          PROBE_LAT_MAX = float(os.environ.get("PROBE_LAT_MAX", "300"))
+          PROBE_LAT_MAX = float(os.environ.get("PROBE_LAT_MAX", "800"))
           PROBE_MAX_RETRIES = int(os.environ.get("PROBE_MAX_RETRIES", "1"))
           TOP_PER_COUNTRY = int(os.environ.get("TOP_PER_COUNTRY", "15"))
           MAX_PORTS_PER_IP = int(os.environ.get("MAX_PORTS_PER_IP", "5"))
@@ -395,12 +402,50 @@ jobs:
           if not PROBE_CITIES:
               PROBE_CITIES = [("BJ", "Beijing"), ("SH", "Shanghai"), ("GZ", "Guangzhou"), ("CD", "Chengdu"), ("CN", None)]
 
-          # 额度信息：只记录是否走 token 和剩余额度，绝不打印 token 本身。
-          GP_QUOTA = {"limit": None, "remaining": None, "consumed": None, "logged": False}
-          GP_QUOTA_LOCK = threading.Lock()  # 探针并发时保护额度字典和额度日志
+          # 额度信息：只记录当前 token 标签和剩余额度，绝不打印 token 本身。
+          GP_QUOTA = {"label": None, "limit": None, "remaining": None, "consumed": None, "logged": False}
+          GP_QUOTA_LOCK = threading.Lock()  # 探针并发时保护额度字典、token 切换和额度日志
+          # token 切换状态：idx 为当前使用的 token 在 GP_TOKENS 中的下标；
+          # dead 记录已耗尽/无效的 token 标签，切换后本轮运行内不再切回。
+          GP_TOKEN_STATE = {"idx": 0, "dead": set()}
 
-          def gp_update_quota(headers):
+          def gp_current_token():
+              # 返回 (下标, 标签, 值)；未配置 token（匿名）返回 (None, "匿名", None)；
+              # 全部 token 已耗尽/无效时返回 (None, "已耗尽", None)，调用方直接算接口异常，不再发请求。
+              with GP_QUOTA_LOCK:
+                  if not GP_TOKENS:
+                      return None, "匿名", None
+                  idx = GP_TOKEN_STATE["idx"]
+                  if idx >= len(GP_TOKENS):
+                      return None, "已耗尽", None
+                  label, value = GP_TOKENS[idx]
+                  return idx, label, value
+
+          def gp_switch_token(used_idx, code):
+              # 当前 token 额度耗尽（429）或无效（401/403）时切到下一个 token。
+              # 并发下多个线程可能同时收到 429：只有第一个真正推进下标并打印切换日志，
+              # 其余线程发现下标已变，直接用新 token 重试，不会来回乱切。
+              # 返回切换后是否还有可用 token。
+              with GP_QUOTA_LOCK:
+                  if used_idx is None:
+                      return False  # 匿名无可切换
+                  if GP_TOKEN_STATE["idx"] != used_idx:
+                      return GP_TOKEN_STATE["idx"] < len(GP_TOKENS)
+                  label = GP_TOKENS[used_idx][0]
+                  GP_TOKEN_STATE["dead"].add(label)
+                  GP_TOKEN_STATE["idx"] = used_idx + 1
+                  GP_QUOTA["logged"] = False  # 新 token 的额度重新打一次
+                  reason = "额度耗尽" if code == 429 else "无效"
+                  if GP_TOKEN_STATE["idx"] < len(GP_TOKENS):
+                      nxt = GP_TOKENS[GP_TOKEN_STATE["idx"]][0]
+                      print(f"    [..] Globalping: {label} {reason}（{code}），切换 {nxt}")
+                      return True
+                  print(f"    [..] Globalping: {label} {reason}（{code}），无可用 token（已配置 {len(GP_TOKENS)} 个）")
+                  return False
+
+          def gp_update_quota(headers, label=None):
               # 从响应头更新额度信息（X-RateLimit-*），失败则忽略。并发调用，加锁防竞态。
+              # 成功响应和 429 等错误响应的响应头都带额度，两种都记录。
               try:
                   if headers is None:
                       return
@@ -413,6 +458,8 @@ jobs:
                   remaining = _int(headers.get("X-RateLimit-Remaining"))
                   consumed = _int(headers.get("X-RateLimit-Consumed"))
                   with GP_QUOTA_LOCK:
+                      if label is not None and (limit is not None or remaining is not None):
+                          GP_QUOTA["label"] = label
                       if limit is not None:
                           GP_QUOTA["limit"] = limit
                       if remaining is not None:
@@ -423,7 +470,7 @@ jobs:
                   pass
 
           def gp_log_quota(force=False):
-              # 打印是否走 token 和本小时剩余额度；force=True 时在最终汇总里再打一次。
+              # 打印当前 token 标签和本小时剩余额度；force=True 时在最终汇总里再打一次。
               # 并发调用，加锁防重复打印和日志串行。
               with GP_QUOTA_LOCK:
                   if GP_QUOTA.get("logged") and not force:
@@ -431,7 +478,13 @@ jobs:
                   if GP_QUOTA.get("remaining") is None and not force:
                       return
                   GP_QUOTA["logged"] = True
-                  mode = "token 已配置" if GP_TOKEN else "匿名（未配置 token）"
+                  if not GP_TOKENS:
+                      mode = "匿名（未配置 token）"
+                  else:
+                      label = GP_QUOTA.get("label") or GP_TOKENS[min(GP_TOKEN_STATE["idx"], len(GP_TOKENS) - 1)][0]
+                      mode = f"{label}（已配置 {len(GP_TOKENS)} 个 token）"
+                      if len(GP_TOKEN_STATE["dead"]) >= len(GP_TOKENS):
+                          mode += "，全部已耗尽/无效"
                   limit = GP_QUOTA.get("limit")
                   remaining = GP_QUOTA.get("remaining")
                   if remaining is None:
@@ -439,16 +492,77 @@ jobs:
                   else:
                       print(f"    [..] Globalping: {mode} | 额度上限 {limit if limit is not None else '?'} /小时 | 本小时剩余 {remaining}")
 
-          def gp_headers():
+          def gp_check_quotas():
+              # 开始检测前预检每个 token 的额度并打印（GET /v1/limits，官方接口，不耗测量额度，
+              # 也不用真发测量）。带 token 返回该账号额度，匿名返回当前出口 IP 额度。
+              # 预检发现当前 token 已耗尽（剩余 0 且无 credits）或无效（401/403）时，
+              # 直接切到下一个可用 token 开始，省得第一轮先吃一排 429。
+              targets = GP_TOKENS if GP_TOKENS else [("匿名", None)]
+              for pos, (label, value) in enumerate(targets):
+                  req = urllib.request.Request(GP_LIMITS_API, headers=gp_headers(value), method="GET")
+                  try:
+                      with urllib.request.urlopen(req, timeout=15) as r:
+                          data = json.loads(r.read().decode())
+                  except urllib.error.HTTPError as e:
+                      print(f"    [..] Globalping {label} 额度查询失败（{e.code}）")
+                      if GP_TOKENS and e.code in (401, 403):
+                          with GP_QUOTA_LOCK:
+                              GP_TOKEN_STATE["dead"].add(label)
+                              if GP_TOKEN_STATE["idx"] == pos:
+                                  GP_TOKEN_STATE["idx"] = pos + 1
+                      continue
+                  except Exception as e:
+                      print(f"    [..] Globalping {label} 额度查询失败（{gp_err_label(e)}）")
+                      continue
+                  create = (((data or {}).get("rateLimit") or {}).get("measurements") or {}).get("create") or {}
+                  limit = create.get("limit")
+                  remaining = create.get("remaining")
+                  reset = create.get("reset")
+                  credits = ((data or {}).get("credits") or {}).get("remaining")
+                  parts = [f"Globalping {label} 额度"]
+                  if limit is not None:
+                      parts.append(f"上限 {limit}/小时")
+                  if remaining is not None:
+                      parts.append(f"剩余 {remaining}")
+                  if isinstance(reset, (int, float)) and reset > 0:
+                      parts.append(f"约 {int(reset // 60) + 1} 分钟后重置")
+                  if credits is not None:
+                      parts.append(f"credits {credits}")
+                  print("    [..] " + " | ".join(parts))
+                  if GP_TOKENS and remaining == 0 and not credits:
+                      with GP_QUOTA_LOCK:
+                          GP_TOKEN_STATE["dead"].add(label)
+                          if GP_TOKEN_STATE["idx"] == pos:
+                              GP_TOKEN_STATE["idx"] = pos + 1
+                              if GP_TOKEN_STATE["idx"] < len(GP_TOKENS):
+                                  print(f"    [..] Globalping: {label} 额度已耗尽（预检），直接使用 {GP_TOKENS[GP_TOKEN_STATE['idx']][0]}")
+                  # 当前 token 的额度记入 GP_QUOTA，避免检测中重复打印同一份
+                  with GP_QUOTA_LOCK:
+                      if remaining is not None and (not GP_TOKENS or GP_TOKEN_STATE["idx"] == pos):
+                          GP_QUOTA.update({"label": label, "limit": limit, "remaining": remaining, "logged": True})
+
+          def gp_headers(token_value=None):
               h = {"Content-Type": "application/json"}
-              if GP_TOKEN:
-                  h["Authorization"] = f"Bearer {GP_TOKEN}"
+              if token_value:
+                  h["Authorization"] = f"Bearer {token_value}"
               return h
 
+          def gp_err_label(e):
+              # 把非 HTTP 异常归类成短标签，打印在接口异常后面，如 接口异常（网络超时）。
+              if isinstance(e, (TimeoutError, socket.timeout)):
+                  return "网络超时"
+              if isinstance(e, urllib.error.URLError):
+                  return "网络超时" if isinstance(e.reason, (TimeoutError, socket.timeout)) else "网络错误"
+              return "请求异常"
+
           def gp_post(ip, port, city=None):
-              # 创建一次测量。返回 measurement id；请求失败/返回异常则返回 None。
+              # 创建一次测量。返回 (measurement id, token 值, token 标签, 异常标签)；
+              # 成功时异常标签为 None；失败时 id 为 None，异常标签为状态码或原因
+              # （如 "429"/"401"/"422"/"网络超时"），打印成 接口异常（429），
+              # 便于区分额度耗尽、token 无效、城市无探针、网络问题。
+              # token 额度耗尽（429）或无效（401/403）时自动切换下一个 token 并重试本次创建，
+              # 全部 token 不可用才算接口异常；422（城市无探针）和网络错误与 token 无关，不切换。
               # city 指定时只用该城市探针；city=None 时用全国 CN 探针（不指定城市）。
-              # 422（该城市无可用探针）会抛 HTTPError，被 except 捕获返回 None，算接口异常。
               if city:
                   locations = [{"country": "CN", "city": city, "limit": 1}]
               else:
@@ -459,20 +573,31 @@ jobs:
                   "locations": locations,
                   "measurementOptions": {"port": port, "protocol": "TCP", "packets": PROBE_PACKETS},
               }).encode()
-              req = urllib.request.Request(GP_API, data=body, headers=gp_headers(), method="POST")
-              try:
-                  with urllib.request.urlopen(req, timeout=15) as r:
-                      gp_update_quota(r.headers)
-                      data = json.loads(r.read().decode())
-              except Exception:
-                  return None
-              gp_log_quota()
-              mid = data.get("id") if isinstance(data, dict) else None
-              return mid if isinstance(mid, str) and mid else None
+              while True:
+                  idx, label, value = gp_current_token()
+                  if label == "已耗尽":
+                      return None, None, None, "429"
+                  req = urllib.request.Request(GP_API, data=body, headers=gp_headers(value), method="POST")
+                  try:
+                      with urllib.request.urlopen(req, timeout=15) as r:
+                          gp_update_quota(r.headers, label)
+                          data = json.loads(r.read().decode())
+                  except urllib.error.HTTPError as e:
+                      gp_update_quota(e.headers, label)  # 429 响应头也带剩余额度，照样记录
+                      if e.code in (401, 403, 429) and gp_switch_token(idx, e.code):
+                          continue  # 已切换 token，重试本次创建
+                      return None, None, None, str(e.code)
+                  except Exception as e:
+                      return None, None, None, gp_err_label(e)
+                  gp_log_quota()
+                  mid = data.get("id") if isinstance(data, dict) else None
+                  if isinstance(mid, str) and mid:
+                      return mid, value, label, None
+                  return None, None, None, "字段异常"
 
-          def gp_poll(mid):
-              # 轮询一次测量直到 finished。
-              # 返回 ('ok', avg, loss) / ('unreachable', None, None) / ('abnormal', None, None)。
+          def gp_poll(mid, token_value=None, label=None):
+              # 轮询一次测量直到 finished。用创建该测量时的 token 轮询，中途切换不影响。
+              # 返回 (status, avg, loss, 异常标签)：status 为 ok/unreachable/abnormal；
               # abnormal = 接口级异常（轮询超时、返回字段异常等），无法确定通不通。
               # ok = 收到包（rcv>0），loss/avg 原样返回；单次丢包率不再单独判通/不通，
               # 丢包率只在汇总时算平均值过滤（见 gp_probe_cn）。
@@ -480,39 +605,39 @@ jobs:
               while time.time() < deadline:
                   time.sleep(PROBE_POLL_INTERVAL)
                   try:
-                      req = urllib.request.Request(f"{GP_API}/{mid}", headers=gp_headers(), method="GET")
+                      req = urllib.request.Request(f"{GP_API}/{mid}", headers=gp_headers(token_value), method="GET")
                       with urllib.request.urlopen(req, timeout=15) as r:
-                          gp_update_quota(r.headers)
+                          gp_update_quota(r.headers, label)
                           data = json.loads(r.read().decode())
                   except Exception:
                       continue
                   if not isinstance(data, dict):
-                      return "abnormal", None, None
+                      return "abnormal", None, None, "字段异常"
                   if data.get("status") != "finished":
                       continue
                   results = data.get("results")
                   if not isinstance(results, list) or not results:
-                      return "abnormal", None, None
+                      return "abnormal", None, None, "字段异常"
                   res = results[0] or {}
                   stats = (res.get("result") or {}).get("stats")
                   if not isinstance(stats, dict) or "rcv" not in stats:
-                      return "abnormal", None, None
+                      return "abnormal", None, None, "字段异常"
                   if stats.get("rcv", 0) and stats.get("rcv", 0) > 0:
                       avg = stats.get("avg")
                       avg = float(avg) if isinstance(avg, (int, float)) else None
                       loss = stats.get("loss")
                       loss = float(loss) if isinstance(loss, (int, float)) else None
-                      return "ok", avg, loss
-                  return "unreachable", None, None
-              return "abnormal", None, None
+                      return "ok", avg, loss, None
+                  return "unreachable", None, None, None
+              return "abnormal", None, None, "轮询超时"
 
           def gp_probe_once(ip, port, city=None):
-              # 单次探针尝试。返回 ('ok', avg, loss) /
-              # ('unreachable', None, None) / ('abnormal', None, None)。
-              mid = gp_post(ip, port, city)
+              # 单次探针尝试。返回 (status, avg, loss, 异常标签)：
+              # ok（通）/ unreachable（不通）/ abnormal（接口异常，标签为状态码或原因）。
+              mid, token_value, label, err = gp_post(ip, port, city)
               if not mid:
-                  return "abnormal", None, None
-              return gp_poll(mid)
+                  return "abnormal", None, None, err
+              return gp_poll(mid, token_value, label)
 
           def gp_probe_cn(ip, port):
               # 配置化多城探测 + 通用多数裁决 + 无多数重试：
@@ -553,7 +678,7 @@ jobs:
                   n_ok = n_unreach = n_abn = 0
                   ok_items = []
                   round_attempts = []
-                  for i, ((code, city), (status, avg, loss)) in enumerate(zip(cities, results)):
+                  for i, ((code, city), (status, avg, loss, err)) in enumerate(zip(cities, results)):
                       tag = f"{start_num + i}{code}"
                       if status == "ok":
                           round_attempts.append((tag, "通", avg, loss))
@@ -563,7 +688,7 @@ jobs:
                           round_attempts.append((tag, "不通", None, None))
                           n_unreach += 1
                       else:  # abnormal（含 422）
-                          round_attempts.append((tag, "接口异常", None, None))
+                          round_attempts.append((tag, f"接口异常（{err}）" if err else "接口异常", None, None))
                           n_abn += 1
                   return n_ok, n_unreach, n_abn, ok_items, round_attempts
 
@@ -687,6 +812,7 @@ jobs:
               print(f"Skipped {skipped} endpoints from blacklist (excluded CIDRs / manual entries)")
 
           print(f"Total endpoints to test: {len(items)}")
+          gp_check_quotas()  # 检测前预检各 token 额度并打印
           results = []
           probe_latency = {}  # (ip, port) -> 探针 avg 延迟 ms；None 表示探针接口异常跳过
           local_port = LOCAL_PORT
