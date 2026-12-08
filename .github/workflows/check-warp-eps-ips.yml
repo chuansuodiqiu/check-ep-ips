@@ -169,11 +169,11 @@ jobs:
           CONFIG = "config.json"
           # 数据源：URL + 该接口对应的 country 字段名
           API_SOURCES = [
-              ("https://ipinfo.io/json", "country"),
-              ("https://api.ip.sb/geoip", "country_code"),
               ("https://ipwho.is/", "country_code"),
               ("https://api.ip2location.io/", "country_code"),
               ("http://ip-api.com/json/", "countryCode"),
+              ("https://ipinfo.io/json", "country"),
+              ("https://api.ip.sb/geoip", "country_code"),
           ]
 
           # 剔除列表：命中的 IP 不参与验证
@@ -772,6 +772,8 @@ jobs:
                   local_port += 1
                   continue
 
+              print("    [..] 马斯克 Connected")
+
               # ========== 新增：Globalping 中国探针（阿斯克 连通后、地理位置查询前） ==========
               probe_avg = None
               probe_status, probe_avg, probe_loss, probe_attempts, probe_retried = gp_probe_cn(ip, int(rport))
@@ -816,7 +818,6 @@ jobs:
               else:
                   print(f"    [..] probe CN: {_att_txt} 跳过")
 
-              print("    [..] Connected / early OK, waiting API...")
               if curl_proc.poll() is None:
                   try:
                       curl_proc.wait(timeout=API_TIMEOUT + 2)
