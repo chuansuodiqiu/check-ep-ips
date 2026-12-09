@@ -30,8 +30,8 @@ permissions:
   contents: write
 
 env:
-  CONNECT_TIMEOUT: "6"  # 阿斯克 连端点后，等待 马斯克 建连成功的最长秒数，超时判失败
-  CONNECT_MAX_RETRIES: "2"  # 阿斯克 建连无效（本地端口未就绪/超时未 Connected）时最多重试几次；0=不重试，总尝试=1+该值
+  CONNECT_TIMEOUT: "5"  # 阿斯克 连端点后，等待 马斯克 建连成功的最长秒数，超时判失败
+  CONNECT_MAX_RETRIES: "1"  # 阿斯克 建连无效（本地端口未就绪/超时未 Connected）时最多重试几次；0=不重试，总尝试=1+该值
   KEEP_ENDPOINTS: ${{ vars.KEEP_ENDPOINTS_WARP }}  # 不可剔除列表（仓库 Variables 里的 KEEP_ENDPOINTS_WARP，JSON 数组，元素格式 "ip:端口@地区"）：在仓库 Settings → Secrets and variables → Actions → Variables 里改，不写进 yml；命中的端点无论哪一步被判剔除都保留进最终列表，地区用配置值；不在测试列表里也会补进最终列表；变量未配/为空=无不可剔除端点
   API_TIMEOUT: "3"  # 每个地理位置接口（查国家）的单次查询超时秒数
   API_RETRY: "3"  # 地理位置接口结果不一致时，最多重试次数
