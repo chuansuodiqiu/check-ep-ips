@@ -30,7 +30,9 @@ permissions:
   contents: write
 
 env:
-  CONNECT_TIMEOUT: "3"  # 阿斯克 连端点后，等待 马斯克 建连成功的最长秒数，超时判失败
+  CONNECT_TIMEOUT: "6"  # 阿斯克 连端点后，等待 马斯克 建连成功的最长秒数，超时判失败
+  CONNECT_MAX_RETRIES: "2"  # 阿斯克 建连无效（本地端口未就绪/超时未 Connected）时最多重试几次；0=不重试，总尝试=1+该值
+  KEEP_ENDPOINTS: ${{ vars.KEEP_ENDPOINTS_ZT }}  # 不可剔除列表（仓库 Variables 里的 KEEP_ENDPOINTS_ZT，JSON 数组，元素格式 "ip:端口@地区"）：在仓库 Settings → Secrets and variables → Actions → Variables 里改，不写进 yml；命中的端点无论哪一步被判剔除都保留进最终列表，地区用配置值；不在测试列表里也会补进最终列表；变量未配/为空=无不可剔除端点
   API_TIMEOUT: "3"  # 每个地理位置接口（查国家）的单次查询超时秒数
   API_RETRY: "3"  # 地理位置接口结果不一致时，最多重试次数
   LOCAL_PORT_START: "5000"  # 本地 SOCKS 端口起始号，每个端点依次占一个端口；wp 从 4000、ZT 从 5000 起，两个流程同时跑不冲突
@@ -162,7 +164,29 @@ jobs:
           import json, os, re, subprocess, time, pathlib, socket, urllib.request, urllib.error, ipaddress, threading
           from concurrent.futures import ThreadPoolExecutor
 
-          CONNECT_TIMEOUT = int(os.environ.get("CONNECT_TIMEOUT", "5"))
+          CONNECT_TIMEOUT = int(os.environ.get("CONNECT_TIMEOUT", "6"))
+          CONNECT_MAX_RETRIES = int(os.environ.get("CONNECT_MAX_RETRIES", "2"))
+          try:
+              _keep_raw = json.loads(os.environ.get("KEEP_ENDPOINTS", "[]") or "[]")
+          except Exception:
+              _keep_raw = []
+          KEEP_SET = set()
+          KEEP_REGION = {}  # (ip, port) -> 配置的地区名（原始数据已知地区；国旗在输出时统一加，这里只留地区名）
+          if isinstance(_keep_raw, list):
+              for _e in _keep_raw:
+                  _e = str(_e).strip()
+                  _addr, _, _region = _e.partition("@")
+                  if ":" in _addr:
+                      _kip, _kport = _addr.rsplit(":", 1)
+                      _key = (_kip.strip(), _kport.strip())
+                      KEEP_SET.add(_key)
+                      _region = "".join(re.findall(r"[\u4e00-\u9fff]+", _region))  # 去掉国旗 emoji，只留地区名
+                      if _region:
+                          KEEP_REGION[_key] = _region
+          def is_keep(ip, port):
+              return (str(ip), str(port)) in KEEP_SET
+          def keep_region(ip, port):
+              return KEEP_REGION.get((str(ip), str(port)), "未知")
           API_TIMEOUT = int(os.environ.get("API_TIMEOUT", "10"))
           API_RETRY = int(os.environ.get("API_RETRY", "2"))
           LOCAL_PORT = int(os.environ.get("LOCAL_PORT_START", "5000"))
@@ -850,7 +874,7 @@ jobs:
 
           # 剔除黑名单：命中 IP / IP:端口 / 网段前缀的，任意端口都排除
           original_count = len(items)
-          items = [(ip, port) for ip, port in items if not is_blacklisted(ip, port)]
+          items = [(ip, port) for ip, port in items if is_keep(ip, port) or not is_blacklisted(ip, port)]
           skipped = original_count - len(items)
           if skipped:
               print(f"Skipped {skipped} endpoints from blacklist (excluded CIDRs / manual entries)")
@@ -875,89 +899,103 @@ jobs:
                   local_port += 1
                   continue
 
-              log_path = f"usque_{local_port}.log"
-              try:
-                  if os.path.exists(log_path):
-                      os.remove(log_path)
-              except Exception:
-                  pass
-
-              proc, logf = start_usque(local_port, rport, log_path)
-
-              ready = False
-              for _ in range(20):
-                  time.sleep(0.35)
-                  if port_open(local_port):
-                      ready = True
-                      break
-                  if "listening on" in read_log(log_path):
-                      ready = True
-                      break
-                  if proc.poll() is not None:
-                      break
-
-              if not ready:
-                  print("    [FAIL] local port not ready")
-                  log = read_log(log_path).strip()
-                  if log:
-                      print("    ---- usque log ----")
-                      print(mask_ip_text(log))
-                      print("    -------------------")
-                  try:
-                      logf.close()
-                  except Exception:
-                      pass
-                  stop_usque()
-                  local_port += 1
-                  continue
-
-              curl_cmd = [
-                  "curl", "-s",
-                  "-x", f"socks5h://127.0.0.1:{local_port}",
-                  "--max-time", str(API_TIMEOUT),
-                  "-o", f"resp_{local_port}.txt",
-                  API_SOURCES[0][0],
-              ]
-              curl_proc = subprocess.Popen(curl_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
               connected = False
               early_ok = False
-              deadline = time.time() + CONNECT_TIMEOUT
-              while time.time() < deadline:
-                  time.sleep(0.12)
-                  log = read_log(log_path)
-                  if "Connected to MASQUE server" in log:
-                      connected = True
-                      break
-                  if curl_proc.poll() is not None:
-                      resp = ""
-                      try:
-                          resp = pathlib.Path(f"resp_{local_port}.txt").read_text(encoding="utf-8", errors="ignore")
-                      except Exception:
-                          pass
-                      if parse_cc(resp, API_SOURCES[0][1]):
-                          early_ok = True
-                      if "Connected to MASQUE server" in read_log(log_path):
-                          connected = True
-                      break
-
-              if not connected and not early_ok:
-                  print(f"    [FAIL] no MASQUE connect within {CONNECT_TIMEOUT}s after API start")
-                  if curl_proc.poll() is None:
-                      curl_proc.kill()
-                  log = read_log(log_path).strip()
-                  if log:
-                      print("    ---- usque log ----")
-                      print(mask_ip_text(log))
-                      print("    -------------------")
+              curl_proc = None
+              logf = None
+              proc = None
+              for _attempt in range(1 + max(0, CONNECT_MAX_RETRIES)):
+                  if _attempt:
+                      print(f"    [..] 阿斯克 建连无效，重试 {_attempt}/{CONNECT_MAX_RETRIES}")
+                  log_path = f"usque_{local_port}.log"
                   try:
-                      logf.close()
+                      if os.path.exists(log_path):
+                          os.remove(log_path)
                   except Exception:
                       pass
-                  stop_usque()
+
+                  proc, logf = start_usque(local_port, rport, log_path)
+
+                  ready = False
+                  for _ in range(20):
+                      time.sleep(0.35)
+                      if port_open(local_port):
+                          ready = True
+                          break
+                      if "listening on" in read_log(log_path):
+                          ready = True
+                          break
+                      if proc.poll() is not None:
+                          break
+
+                  if not ready:
+                      print("    [FAIL] local port not ready")
+                      log = read_log(log_path).strip()
+                      if log:
+                          print("    ---- usque log ----")
+                          print(mask_ip_text(log))
+                          print("    -------------------")
+                      try:
+                          logf.close()
+                      except Exception:
+                          pass
+                      stop_usque()
+                      continue
+
+                  curl_cmd = [
+                      "curl", "-s",
+                      "-x", f"socks5h://127.0.0.1:{local_port}",
+                      "--max-time", str(API_TIMEOUT),
+                      "-o", f"resp_{local_port}.txt",
+                      API_SOURCES[0][0],
+                  ]
+                  curl_proc = subprocess.Popen(curl_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+                  connected = False
+                  early_ok = False
+                  deadline = time.time() + CONNECT_TIMEOUT
+                  while time.time() < deadline:
+                      time.sleep(0.12)
+                      log = read_log(log_path)
+                      if "Connected to MASQUE server" in log:
+                          connected = True
+                          break
+                      if curl_proc.poll() is not None:
+                          resp = ""
+                          try:
+                              resp = pathlib.Path(f"resp_{local_port}.txt").read_text(encoding="utf-8", errors="ignore")
+                          except Exception:
+                              pass
+                          if parse_cc(resp, API_SOURCES[0][1]):
+                              early_ok = True
+                          if "Connected to MASQUE server" in read_log(log_path):
+                              connected = True
+                          break
+
+                  if not connected and not early_ok:
+                      print(f"    [FAIL] no MASQUE connect within {CONNECT_TIMEOUT}s after API start")
+                      if curl_proc.poll() is None:
+                          curl_proc.kill()
+                      log = read_log(log_path).strip()
+                      if log:
+                          print("    ---- usque log ----")
+                          print(mask_ip_text(log))
+                          print("    -------------------")
+                      try:
+                          logf.close()
+                      except Exception:
+                          pass
+                      stop_usque()
+                      continue
+
+                  break
+              if not connected and not early_ok:
+                  if is_keep(ip, rport):
+                      print(f"    [KEEP] {mask_ip(ip)}:{rport}  ->  {keep_region(ip, rport)}（不可剔除列表，建连失败仍保留，地区用配置值）")
+                      results.append(f"{ip}:{rport}@{keep_region(ip, rport)} | {ip} | {rport} |")
+                      probe_latency[(ip, rport)] = None
                   local_port += 1
                   continue
-
               print("    [..] 马斯克 Connected")
 
               # ========== Globalping 中国探针（阿斯克 连通后、地理位置查询前） ==========
@@ -1024,20 +1062,21 @@ jobs:
                   if new_cc is not None:
                       cc = new_cc
 
-              if probe_dropped:
-                  # 探针已剔除：只打印地区，不收录
+              if probe_dropped and not is_keep(ip, rport):
+                  # 探针已剔除：只打印地区，不收录（不可剔除列表命中则落到下面收录）
                   _region = f"{country_name(cc)} ({cc})" if cc else "未知"
                   print(f"    [FAIL] {mask_ip(ip)}:{rport}  ->  {_region}，探针剔除，不收录")
-              elif cc and cc.upper() in EXCLUDED_CC_SET:
-                  # 地理位置在排除国家列表里（如 CN）→ 剔除，不收录
+              elif cc and cc.upper() in EXCLUDED_CC_SET and not is_keep(ip, rport):
+                  # 地理位置在排除国家列表里（如 CN）→ 剔除，不收录（不可剔除列表命中则落到下面收录）
                   print(f"    [DROP] {mask_ip(ip)}:{rport}  ->  {country_name(cc)} ({cc})，在排除国家列表里，剔除")
               else:
                   if cc:
                       name = country_name(cc)
-                      print(f"    [OK] {mask_ip(ip)}:{rport}  ->  {name} ({cc})")
+                      _keep_tag = "（不可剔除列表，探针/地区剔除仍保留）" if is_keep(ip, rport) and (probe_dropped or cc.upper() in EXCLUDED_CC_SET) else ""
+                      print(f"    [OK] {mask_ip(ip)}:{rport}  ->  {name} ({cc}){_keep_tag}")
                   else:
-                      name = "未知"
-                      print(f"    [OK] {mask_ip(ip)}:{rport}  ->  未知 (API failed, MASQUE connected)")
+                      name = keep_region(ip, rport) if is_keep(ip, rport) else "未知"
+                      print(f"    [OK] {mask_ip(ip)}:{rport}  ->  {name} (API failed, MASQUE connected)")
 
                   results.append(f"{ip}:{rport}@{name} | {ip} | {rport} |")
                   probe_latency[(ip, rport)] = probe_sort_lat
@@ -1055,6 +1094,13 @@ jobs:
               local_port += 1
 
           stop_usque()
+          # 不可剔除列表里不在测试列表中的端点：补进最终列表，地区未知
+          _tested = {(str(_ip), str(_port)) for _ip, _port in items}
+          for _kip, _kport in sorted(KEEP_SET):
+              if (_kip, _kport) not in _tested:
+                  print(f"[KEEP] {mask_ip(_kip)}:{_kport}  ->  {keep_region(_kip, _kport)}（不可剔除列表，不在测试列表，补入，地区用配置值）")
+                  results.append(f"{_kip}:{_kport}@{keep_region(_kip, _kport)} | {_kip} | {_kport} |")
+                  probe_latency[(_kip, _kport)] = None
           print("\n========================================")
           print(f"  Done  total_source={len(items)}  valid={len(results)}")
           print("========================================")
@@ -1072,7 +1118,7 @@ jobs:
               except Exception:
                   return "未知"
 
-          if all(region_of(line) == "未知" for line in results):
+          if all(region_of(line) == "未知" for line in results) and not any(is_keep(*line.split("|",1)[0].split("@",1)[0].strip().rsplit(":",1)) for line in results):
               print("All regions are 未知 → skip commit")
               pathlib.Path("check_should_commit").write_text("0\n", encoding="utf-8")
               raise SystemExit(0)
@@ -1101,6 +1147,9 @@ jobs:
               entries.sort(key=lambda x: (not x[2], int(x[0]) if x[0].isdigit() else 0))
               # 最多保留 MAX_PORTS_PER_IP 个
               kept = entries[:MAX_PORTS_PER_IP]
+              for e in entries[MAX_PORTS_PER_IP:]:
+                  if is_keep(ip, e[0]):
+                      kept.append(e)  # 不可剔除列表命中：不受同 IP 端口上限剔除
               final_results.extend([e[1] for e in kept])
 
           results = final_results
@@ -1124,7 +1173,12 @@ jobs:
           results = []
           for _region, _lines in _by_region.items():
               _lines.sort(key=_lat_key)
-              results.extend(_lines[:TOP_PER_COUNTRY])
+              _kept_lines = _lines[:TOP_PER_COUNTRY]
+              for _line in _lines[TOP_PER_COUNTRY:]:
+                  _k = _line.split("|", 1)[0].split("@", 1)[0].strip().rsplit(":", 1)
+                  if len(_k) == 2 and is_keep(_k[0], _k[1]):
+                      _kept_lines.append(_line)  # 不可剔除列表命中：不受每国上限剔除
+              results.extend(_kept_lines)
 
           # ========== 需求1：最终排序（相同地区挨在一起，优先顺序：日本 > 韩国 > 新加坡 > 香港） ==========
           PRIORITY = {
@@ -1230,7 +1284,7 @@ jobs:
                   masked = mask_ip_text(ip)
                   return f"{masked}@{port}-{cc}" if cc else f"{masked}@{port}"
               except Exception:
-                  return mask_ip_text(line)
+                  return mask_ip_text(line.split("|", 1)[0].strip())  # 异常兜底也不打印后缀
 
           old_lines = {}
           for ln in primary_text.splitlines():
