@@ -849,11 +849,11 @@ jobs:
                           items.append(it)
                           seen.add(it)
                           added += 1
-                  print(f"Merged remote extra {EXTRA_FILE}: +{added} unique (raw {len(extra_items)})")
+                  print(f"Merged remote extra {EXTRA_FILE}: +{added} unique (raw {len(extra_items)})", flush=True)
               else:
-                  print(f"Remote extra {EXTRA_FILE} is empty, ignore")
+                  print(f"Remote extra {EXTRA_FILE} is empty, ignore", flush=True)
           else:
-              print(f"Remote extra {EXTRA_FILE} not found, ignore")
+              print(f"Remote extra {EXTRA_FILE} not found, ignore", flush=True)
           # 本地附加源（仓库根目录的 ep-wp.txt / ep-zt.txt）
           local_extra_path = pathlib.Path(LOCAL_EXTRA_FILE)
           if local_extra_path.is_file():
@@ -866,20 +866,20 @@ jobs:
                           items.append(it)
                           seen.add(it)
                           added += 1
-                  print(f"Merged local extra {LOCAL_EXTRA_FILE}: +{added} unique (raw {len(local_extra_items)})")
+                  print(f"Merged local extra {LOCAL_EXTRA_FILE}: +{added} unique (raw {len(local_extra_items)})", flush=True)
               else:
-                  print(f"Local extra {LOCAL_EXTRA_FILE} is empty, ignore")
+                  print(f"Local extra {LOCAL_EXTRA_FILE} is empty, ignore", flush=True)
           else:
-              print(f"Local extra {LOCAL_EXTRA_FILE} not found, ignore")
+              print(f"Local extra {LOCAL_EXTRA_FILE} not found, ignore", flush=True)
 
           # 剔除黑名单：命中 IP / IP:端口 / 网段前缀的，任意端口都排除
           original_count = len(items)
           items = [(ip, port) for ip, port in items if is_keep(ip, port) or not is_blacklisted(ip, port)]
           skipped = original_count - len(items)
           if skipped:
-              print(f"Skipped {skipped} endpoints from blacklist (excluded CIDRs / manual entries)")
+              print(f"Skipped {skipped} endpoints from blacklist (excluded CIDRs / manual entries)", flush=True)
 
-          print(f"Total endpoints to test: {len(items)}")
+          print(f"Total endpoints to test: {len(items)}", flush=True)
           gp_check_quotas()  # 检测前预检各 token 额度并打印
           results = []
           probe_latency = {}  # (ip, port) -> 排序延迟 ms（>=3 中位数/=2 平均数/=1 该值）；None 表示探针接口异常跳过
