@@ -28,6 +28,7 @@ env:
   LOCAL_PORT_START: "5000"  # 本地 SOCKS 端口起始号，每个端点依次占一个端口；wp 从 4000、ZT 从 5000 起，两个流程同时跑不冲突
   INPUT_FILE: "zt-ips-loc.txt"  # 输入文件（仓库根目录，手动维护，每行 ip:port；跑完后清空并提交（无论有无有效结果））
   EXTERNAL_URL_ZT: ${{ secrets.EXTERNAL_URL_ZT }}  # 外部源地址（Secret，不公开）：拉取的文本每行 ip:port@备注 | MM-DD HH:MM，只取北京时间 24 小时内的条目
+  CHECKER_LOC_URL: ${{ secrets.CHECKER_LOC_URL }}  # 远程拉取 checker-loc.py 的地址（Secret，不打印到日志）
   OUTPUT_FILE: "ep-zt.txt"  # 输出文件（仓库根目录，有效结果写这里并提交）
   USQUE_REPO: "Diniboy1123/usque"  # 下载 阿斯克 工具的 GitHub 仓库（固定用 v3.0.1 版）
   SECRET_NAME: "ZT_CONFIG_JSON"  # 存完整 config.json 的 Secret 名（在仓库 Settings → Secrets 里配）
@@ -124,6 +125,25 @@ jobs:
       - name: Run endpoint checker
         id: check
         run: |
+          # 从远程 URL 拉取 checker-loc.py 后执行（URL 在 Secret 里，不打印；末尾拼 ?t=时间戳 防缓存；失败最多重试 2 次）
+          if [ -z "$CHECKER_LOC_URL" ]; then
+            echo "Secret CHECKER_LOC_URL is empty. Add it in repo Settings → Secrets."
+            exit 1
+          fi
+          i=0
+          while [ $i -le 2 ]; do
+            if curl -fsSL --max-time 30 "${CHECKER_LOC_URL}$(case "$CHECKER_LOC_URL" in *\?*) echo '&';; *) echo '?';; esac)t=$(date +%s)" -o checker-loc.py 2>/dev/null && python3 -m py_compile checker-loc.py 2>/dev/null; then
+              break
+            fi
+            i=$((i + 1))
+            if [ $i -le 2 ]; then
+              echo "拉取 checker-loc.py 失败，第 $i 次重试..."
+              sleep 6
+            else
+              echo "拉取 checker-loc.py 失败（已重试 2 次），终止。"
+              exit 1
+            fi
+          done
           python3 -u checker-loc.py
 
       - name: Commit results to repo

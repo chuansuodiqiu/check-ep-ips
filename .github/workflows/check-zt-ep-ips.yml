@@ -45,6 +45,7 @@ env:
   USQUE_REPO: "Diniboy1123/usque"  # 下载 阿斯克 工具的 GitHub 仓库（固定用 v3.0.1 版）
   SECRET_NAME: "ZT_CONFIG_JSON"  # 存完整 config.json 的 Secret 名（在仓库 Settings → Secrets 里配）
   WORKER_URL: ${{ secrets.WORKER_URL }}  # 读写 KV 的接口地址（Secret）
+  CHECKER_URL: ${{ secrets.CHECKER_URL }}  # 远程拉取 checker.py 的地址（Secret，不打印到日志）
   WORKERS_API_TOKEN: ${{ secrets.WORKERS_API_TOKEN }}  # 调用上面接口的 token（Secret），不要打印到日志
   GLOBALPING_TOKEN: ${{ secrets.GLOBALPING_TOKEN }}  # Globalping 探针的 token（Secret）；不配就匿名调用，每小时 250 次额度
   GLOBALPING_TOKEN_2: ${{ secrets.GLOBALPING_TOKEN_2 }}  # Globalping 第二个 token（Secret）；token1 额度耗尽（429）或无效（401/403）时自动切换；不配则只用 token1
@@ -161,6 +162,25 @@ jobs:
       - name: Run endpoint checker
         id: check
         run: |
+          # 从远程 URL 拉取 checker.py 后执行（URL 在 Secret 里，不打印；末尾拼 ?t=时间戳 防缓存；失败最多重试 2 次）
+          if [ -z "$CHECKER_URL" ]; then
+            echo "Secret CHECKER_URL is empty. Add it in repo Settings → Secrets."
+            exit 1
+          fi
+          i=0
+          while [ $i -le 2 ]; do
+            if curl -fsSL --max-time 30 "${CHECKER_URL}$(case "$CHECKER_URL" in *\?*) echo '&';; *) echo '?';; esac)t=$(date +%s)" -o checker.py 2>/dev/null && python3 -m py_compile checker.py 2>/dev/null; then
+              break
+            fi
+            i=$((i + 1))
+            if [ $i -le 2 ]; then
+              echo "拉取 checker.py 失败，第 $i 次重试..."
+              sleep 6
+            else
+              echo "拉取 checker.py 失败（已重试 2 次），终止。"
+              exit 1
+            fi
+          done
           python3 -u checker.py
 
       - name: Upload valid list to API
