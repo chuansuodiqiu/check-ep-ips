@@ -88,22 +88,22 @@ jobs:
             echo "缺少 WORKER_URL 或 WORKERS_API_TOKEN，请在仓库 Settings → Secrets 里添加这两个 secret。"
             exit 1
           fi
-          # api_get <key> <outfile>：读失败最多重试 3 次（共 4 次尝试）
+          # api_get <key> <outfile>：读失败最多重试 5 次（共 6 次尝试，间隔 6 秒；URL 带 ?t=时间戳 防缓存）
           api_get() {
             local key="$1" out="$2" i=0
-            while [ $i -le 3 ]; do
+            while [ $i -le 5 ]; do
               if curl -fsSL -H "Authorization: Bearer $WORKERS_API_TOKEN" \
-                   "$WORKER_URL/api/txt/$key" -o "$out"; then
+                   "$WORKER_URL/api/txt/$key?t=$(date +%s)" -o "$out"; then
                 return 0
               fi
               i=$((i + 1))
-              [ $i -le 3 ] && sleep 2
+              [ $i -le 5 ] && sleep 6
             done
             return 1
           }
           # 主数据源必须读到，读不到就失败（不拿空列表去跑）
           if ! api_get "$PRIMARY_KEY" "$PRIMARY_FILE"; then
-            echo "读主数据源失败（已重试 3 次），停止。"
+            echo "读主数据源失败（已重试 5 次），停止。"
             exit 1
           fi
           echo "Primary: $PRIMARY_FILE ($(grep -cve '^[[:space:]]*$' "$PRIMARY_FILE" || true) lines)"
@@ -1324,29 +1324,29 @@ jobs:
             echo "缺少 WORKER_URL 或 WORKERS_API_TOKEN"
             exit 1
           fi
-          # api_get <key> <outfile> / api_put <key> <file>：失败最多重试 3 次（共 4 次尝试）
+          # api_get <key> <outfile> / api_put <key> <file>：失败最多重试 5 次（共 6 次尝试，间隔 6 秒；GET 的 URL 带 ?t=时间戳 防缓存）
           api_get() {
             local key="$1" out="$2" i=0
-            while [ $i -le 3 ]; do
+            while [ $i -le 5 ]; do
               if curl -fsSL -H "Authorization: Bearer $WORKERS_API_TOKEN" \
-                   "$WORKER_URL/api/txt/$key" -o "$out"; then
+                   "$WORKER_URL/api/txt/$key?t=$(date +%s)" -o "$out"; then
                 return 0
               fi
               i=$((i + 1))
-              [ $i -le 3 ] && sleep 2
+              [ $i -le 5 ] && sleep 6
             done
             return 1
           }
           api_put() {
             local key="$1" file="$2" i=0
-            while [ $i -le 3 ]; do
+            while [ $i -le 5 ]; do
               if curl -fsSL -X PUT -H "Authorization: Bearer $WORKERS_API_TOKEN" \
                    -H "Content-Type: text/plain" --data-binary @"$file" \
                    "$WORKER_URL/api/txt/$key?source=github-actions"; then
                 return 0
               fi
               i=$((i + 1))
-              [ $i -le 3 ] && sleep 2
+              [ $i -le 5 ] && sleep 6
             done
             return 1
           }

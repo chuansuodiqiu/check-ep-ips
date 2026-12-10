@@ -68,16 +68,16 @@ jobs:
             exit 0
           fi
           i=0
-          while [ $i -le 3 ]; do
-            if curl -fsSL --max-time 30 -A "Mozilla/5.0" "$EXTERNAL_URL_ZT" -o external.txt; then
+          while [ $i -le 5 ]; do
+            if curl -fsSL --max-time 30 -A "Mozilla/5.0" "${EXTERNAL_URL_ZT}$(case "$EXTERNAL_URL_ZT" in *\?*) echo '&';; *) echo '?';; esac)t=$(date +%s)" -o external.txt; then
               echo "External source fetched."
               exit 0
             fi
             i=$((i + 1))
-            [ $i -le 3 ] && sleep 2
+            [ $i -le 5 ] && sleep 6
           done
           : > external.txt
-          echo "拉取外部源失败（已重试 3 次），跳过外部源，继续跑 zt-ips-loc.txt。"
+          echo "拉取外部源失败（已重试 5 次），跳过外部源，继续跑 zt-ips-loc.txt。"
 
       - name: Write config.json from secret
         env:
