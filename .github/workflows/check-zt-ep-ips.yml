@@ -51,7 +51,7 @@ env:
   GLOBALPING_TOKEN_2: ${{ secrets.GLOBALPING_TOKEN_2 }}  # Globalping 第二个 token（Secret）；token1 额度耗尽（429）或无效（401/403）时自动切换；不配则只用 token1
   # --- 中国探针（Globalping）配置：改这里就能调探针行为，不用动下面的代码 ---
   PROBE_CITIES: "BJ:Beijing,SH:Shanghai,GZ:Guangzhou,CD:Chengdu,CN"  # 探针城市（顺序即打印顺序，一轮内并发请求）：逗号分隔，每项 代码:城市名，城市名留空或只写代码=全国；多数门槛=城市数//2+1（5个→3，7个→4），增删自动适配
-  PROBE_PACKETS: "15"        # 每次探针发几个包（1-16）；包越多，丢包率粒度越细（15 个包时一档约 6.7%）
+  PROBE_PACKETS: "10"        # 每次探针发几个包（1-16）；包越多，丢包率粒度越细（15 个包时一档约 6.7%）
   PROBE_POLL_TIMEOUT: "30"   # 轮询一次测量结果最多等多少秒，超时算接口异常
   PROBE_POLL_INTERVAL: "1"   # 轮询间隔，每隔几秒查一次测量结果（官网限制每测量最多 2 次/秒，1 秒合规且留余量）
   PROBE_SLEEP: "1"           # 重试轮之间停几秒（一轮内全部城市并发请求，不停顿）
