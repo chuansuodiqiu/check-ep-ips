@@ -43,7 +43,7 @@ env:
   PRIMARY_KEY: "warp-ipv4"  # KV 里主列表的 key，有效端点存在这里
   EXTRA_KEY: "warp-ips"  # KV 里候选列表的 key
   USQUE_REMOTE_VERSION: "5.0.0"  # 远程下载的 usque 版本（升级时改这里，并同步更新 checksums-remote.txt）
-  USQUE_LOCAL_VERSION: "5.0.0"  # 仓库根目录本地 zip 的 usque 版本（升级时改这里，并同步更新本地 zip 和 checksums-local.txt）
+  USQUE_LOCAL_VERSION: "3.0.1"  # 仓库根目录本地 zip 的 usque 版本（升级时改这里，并同步更新本地 zip 和 checksums-local.txt）
   SECRET_NAME: "WARP_CONFIG_JSON"  # 存完整 config.json 的 Secret 名（在仓库 Settings → Secrets 里配）
   WORKER_URL: ${{ secrets.WORKER_URL }}  # 读写 KV 的接口地址（Secret）
   CHECKER_URL: ${{ secrets.CHECKER_URL }}  # 远程拉取 checker.py 的地址（Secret，不打印到日志）
@@ -136,7 +136,7 @@ jobs:
           print("config.json OK, keys:", sorted(data.keys()) if isinstance(data, dict) else type(data))
           PY
 
-      - name: Download usque ${{ env.USQUE_REMOTE_VERSION }} (linux amd64)
+      - name: Download usque (linux amd64)
         run: |
           set -e
           REMOTE_ASSET="usque_${USQUE_REMOTE_VERSION}_linux_amd64.zip"

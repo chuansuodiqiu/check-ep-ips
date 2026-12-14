@@ -31,7 +31,7 @@ env:
   CHECKER_LOC_URL: ${{ secrets.CHECKER_LOC_URL }}  # 远程拉取 checker-loc.py 的地址（Secret，不打印到日志）
   OUTPUT_FILE: "ep-warp.txt"  # 输出文件（仓库根目录，有效结果写这里并提交）
   USQUE_REMOTE_VERSION: "5.0.0"  # 远程下载的 usque 版本（升级时改这里，并同步更新 checksums-remote.txt）
-  USQUE_LOCAL_VERSION: "5.0.0"  # 仓库根目录本地 zip 的 usque 版本（升级时改这里，并同步更新本地 zip 和 checksums-local.txt）
+  USQUE_LOCAL_VERSION: "3.0.1"  # 仓库根目录本地 zip 的 usque 版本（升级时改这里，并同步更新本地 zip 和 checksums-local.txt）
   SECRET_NAME: "WARP_CONFIG_JSON"  # 存完整 config.json 的 Secret 名（在仓库 Settings → Secrets 里配）
 
   # --- 排除配置：命中以下两项的端点直接剔除，不测不收录 ---
@@ -99,7 +99,7 @@ jobs:
           print("config.json OK, keys:", sorted(data.keys()) if isinstance(data, dict) else type(data))
           PY
 
-      - name: Download usque ${{ env.USQUE_REMOTE_VERSION }} (linux amd64)
+      - name: Download usque (linux amd64)
         run: |
           set -e
           REMOTE_ASSET="usque_${USQUE_REMOTE_VERSION}_linux_amd64.zip"
