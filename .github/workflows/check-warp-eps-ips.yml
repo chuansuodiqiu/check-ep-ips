@@ -42,7 +42,7 @@ env:
   LOCAL_EXTRA_FILE: "ep-warp.txt"  # 仓库里的本地附加源文件，检测成功后写空
   PRIMARY_KEY: "warp-ipv4"  # KV 里主列表的 key，有效端点存在这里
   EXTRA_KEY: "warp-ips"  # KV 里候选列表的 key
-  USQUE_REPO: "Diniboy1123/usque"  # 下载 阿斯克 工具的 GitHub 仓库（固定用 v5.0.0 版）
+  USQUE_VERSION: "5.0.0"  # usque 版本（升级时只改这里，并同步更新仓库根目录同名 zip 和 checksums.txt）
   SECRET_NAME: "WARP_CONFIG_JSON"  # 存完整 config.json 的 Secret 名（在仓库 Settings → Secrets 里配）
   WORKER_URL: ${{ secrets.WORKER_URL }}  # 读写 KV 的接口地址（Secret）
   CHECKER_URL: ${{ secrets.CHECKER_URL }}  # 远程拉取 checker.py 的地址（Secret，不打印到日志）
@@ -135,11 +135,11 @@ jobs:
           print("config.json OK, keys:", sorted(data.keys()) if isinstance(data, dict) else type(data))
           PY
 
-      - name: Download usque 5.0.0 (linux amd64)
+      - name: Download usque ${{ env.USQUE_VERSION }} (linux amd64)
         run: |
           set -e
-          ASSET="usque_5.0.0_linux_amd64.zip"
-          URL="https://github.com/${USQUE_REPO}/releases/download/v5.0.0/$ASSET"
+          ASSET="usque_${USQUE_VERSION}_linux_amd64.zip"
+          URL="https://github.com/Diniboy1123/usque/releases/download/v${USQUE_VERSION}/$ASSET"
           if [ ! -f checksums.txt ]; then
             echo "checksums.txt 不存在于仓库根目录，无法校验 SHA256，终止执行"
             exit 1

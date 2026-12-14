@@ -30,7 +30,7 @@ env:
   EXTERNAL_URL_WARP: ${{ secrets.EXTERNAL_URL_WARP }}  # 外部源地址（Secret，不公开）：拉取的文本每行 ip:port@备注 | MM-DD HH:MM，只取北京时间 24 小时内的条目
   CHECKER_LOC_URL: ${{ secrets.CHECKER_LOC_URL }}  # 远程拉取 checker-loc.py 的地址（Secret，不打印到日志）
   OUTPUT_FILE: "ep-warp.txt"  # 输出文件（仓库根目录，有效结果写这里并提交）
-  USQUE_REPO: "Diniboy1123/usque"  # 下载 阿斯克 工具的 GitHub 仓库（固定用 v5.0.0 版）
+  USQUE_VERSION: "5.0.0"  # usque 版本（升级时只改这里，并同步更新仓库根目录同名 zip 和 checksums.txt）
   SECRET_NAME: "WARP_CONFIG_JSON"  # 存完整 config.json 的 Secret 名（在仓库 Settings → Secrets 里配）
 
   # --- 排除配置：命中以下两项的端点直接剔除，不测不收录 ---
@@ -98,11 +98,11 @@ jobs:
           print("config.json OK, keys:", sorted(data.keys()) if isinstance(data, dict) else type(data))
           PY
 
-      - name: Download usque 5.0.0 (linux amd64)
+      - name: Download usque ${{ env.USQUE_VERSION }} (linux amd64)
         run: |
           set -e
-          ASSET="usque_5.0.0_linux_amd64.zip"
-          URL="https://github.com/${USQUE_REPO}/releases/download/v5.0.0/$ASSET"
+          ASSET="usque_${USQUE_VERSION}_linux_amd64.zip"
+          URL="https://github.com/Diniboy1123/usque/releases/download/v${USQUE_VERSION}/$ASSET"
           if [ ! -f checksums.txt ]; then
             echo "checksums.txt 不存在于仓库根目录，无法校验 SHA256，终止执行"
             exit 1
