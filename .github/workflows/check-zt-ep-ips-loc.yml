@@ -102,7 +102,7 @@ jobs:
         run: |
           set -e
           ASSET="usque_5.0.0_linux_amd64.zip"
-          URL="https://github.com/${USQUE_REPO}/releases/download/test/$ASSET"
+          URL="https://github.com/${USQUE_REPO}/releases/download/v5.0.0/$ASSET"
           if [ ! -f checksums.txt ]; then
             echo "checksums.txt 不存在于仓库根目录，无法校验 SHA256，终止执行"
             exit 1
